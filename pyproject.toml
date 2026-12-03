@@ -11,10 +11,14 @@ requires-python = ">=3.11"
 dependencies = [
     "aio-pika>=9.4.0,<10.0.0",
     "fastapi>=0.115.0,<1.0.0",
+    "numpy>=1.26.0,<3.0.0",
     "pydantic>=2.8.0,<3.0.0",
     "pydantic-settings>=2.4.0,<3.0.0",
     "pymongo>=4.8.0,<5.0.0",
+    "scikit-learn>=1.5.0,<2.0.0",
+    "sentence-transformers>=3.0.0,<6.0.0",
     "structlog>=24.1.0,<26.0.0",
+    "umap-learn>=0.5.6,<1.0.0",
     "uvicorn[standard]>=0.30.0,<1.0.0",
 ]
 
@@ -55,5 +59,14 @@ packages = ["livo_intelligence"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["mongomock", "mongomock.*"]
+module = [
+    "mongomock",
+    "mongomock.*",
+    "sentence_transformers",
+    "sentence_transformers.*",
+    "sklearn",
+    "sklearn.*",
+    "umap",
+    "umap.*",
+]
 ignore_missing_imports = true

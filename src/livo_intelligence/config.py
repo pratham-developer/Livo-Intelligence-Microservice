@@ -51,10 +51,12 @@ class ServiceSettings(BaseSettings):
     rabbitmq_recluster_dlq_queue: str = "hotel.recluster.dlq.queue"
     rabbitmq_ingestion_prefetch: int = Field(default=50, ge=1)
     min_reviews_for_analysis: int = Field(default=15, ge=1)
+    embedding_model: str = "AkshitaS/bhasha-embed-v0"
 
     @field_validator(
         "api_host",
         "mongodb_database",
+        "embedding_model",
         "rabbitmq_review_exchange",
         "rabbitmq_review_routing_key",
         "rabbitmq_review_queue",
