@@ -3,13 +3,20 @@
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 
 def _ensure_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _require_non_blank_text(value: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError("Value must not be blank.")
+    return stripped
 
 
 UtcDatetime = Annotated[datetime, AfterValidator(_ensure_utc)]
@@ -123,3 +130,46 @@ class HotelAnalysisSnapshot(BaseModel):
         if self.state.status == "IDLE":
             return "PENDING"
         return self.state.status
+
+
+class ReviewCreatedEvent(MongoDocumentModel):
+    """Inbound ReviewCreated event payload emitted by Spring Boot."""
+
+    schema_version: Literal[1] = Field(alias="schemaVersion")
+    event_id: str = Field(alias="eventId")
+    event_type: Literal["ReviewCreated"] = Field(alias="eventType")
+    occurred_at: UtcDatetime = Field(alias="occurredAt")
+    review_id: str = Field(alias="reviewId")
+    hotel_id: str = Field(alias="hotelId")
+    booking_id: str | None = Field(default=None, alias="bookingId")
+    rating: int = Field(ge=1, le=5)
+    content: str
+
+    @field_validator("event_id", "review_id", "hotel_id")
+    @classmethod
+    def _validate_identifiers(cls, value: str) -> str:
+        return _require_non_blank_text(value)
+
+
+class ReclusterRequestedEvent(ApiResponseModel):
+    """Outbound HotelReclusterRequested event published to RabbitMQ."""
+
+    schema_version: Literal[1] = Field(default=1, alias="schemaVersion")
+    event_id: str = Field(alias="eventId", min_length=1)
+    event_type: Literal["HotelReclusterRequested"] = Field(
+        default="HotelReclusterRequested",
+        alias="eventType",
+    )
+    occurred_at: UtcDatetime = Field(alias="occurredAt")
+    hotel_id: str = Field(alias="hotelId", min_length=1)
+    generation: int = Field(ge=1)
+    watermark_seq: int = Field(alias="watermarkSeq", ge=1)
+
+
+class IngestionOutcome(BaseModel):
+    """Result of ingesting one ReviewCreated event."""
+
+    duplicate: bool
+    seq: int | None = None
+    previous_status: ClusteringLifecycleStatus | None = None
+    recluster_request: ReclusterRequestedEvent | None = None

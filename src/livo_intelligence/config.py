@@ -40,9 +40,31 @@ class ServiceSettings(BaseSettings):
     mongodb_uri: str = "mongodb://localhost:27017"
     mongodb_database: str = "livo_intelligence"
     rabbitmq_url: str = "amqp://guest:guest@localhost:5672/"
+    rabbitmq_review_exchange: str = "msg.exchange"
+    rabbitmq_review_routing_key: str = "review.create.key"
+    rabbitmq_review_queue: str = "review.create.msg.queue"
+    rabbitmq_recluster_exchange: str = "intelligence.exchange"
+    rabbitmq_recluster_routing_key: str = "hotel.recluster.key"
+    rabbitmq_recluster_queue: str = "hotel.recluster.msg.queue"
+    rabbitmq_recluster_dlq_exchange: str = "intelligence.dlq.exchange"
+    rabbitmq_recluster_dlq_routing_key: str = "hotel.recluster.dlq.key"
+    rabbitmq_recluster_dlq_queue: str = "hotel.recluster.dlq.queue"
+    rabbitmq_ingestion_prefetch: int = Field(default=50, ge=1)
     min_reviews_for_analysis: int = Field(default=15, ge=1)
 
-    @field_validator("api_host", "mongodb_database")
+    @field_validator(
+        "api_host",
+        "mongodb_database",
+        "rabbitmq_review_exchange",
+        "rabbitmq_review_routing_key",
+        "rabbitmq_review_queue",
+        "rabbitmq_recluster_exchange",
+        "rabbitmq_recluster_routing_key",
+        "rabbitmq_recluster_queue",
+        "rabbitmq_recluster_dlq_exchange",
+        "rabbitmq_recluster_dlq_routing_key",
+        "rabbitmq_recluster_dlq_queue",
+    )
     @classmethod
     def _validate_non_blank_strings(cls, value: str, info: object) -> str:
         field_name = getattr(info, "field_name", "value")

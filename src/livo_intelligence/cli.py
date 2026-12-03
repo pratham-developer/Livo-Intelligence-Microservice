@@ -12,6 +12,7 @@ import uvicorn
 from livo_intelligence.api.app import create_app
 from livo_intelligence.config import ServiceSettings
 from livo_intelligence.logging import configure_logging
+from livo_intelligence.workers.ingestion_consumer import run_ingestion_consumer
 
 
 async def _wait_for_shutdown(process_name: str) -> None:
@@ -46,6 +47,10 @@ def run_process(
                 port=settings.api_port,
                 log_config=None,
             )
+        return 0
+
+    if process_name == "ingestion-consumer":
+        asyncio.run(run_ingestion_consumer(settings))
         return 0
 
     asyncio.run(_wait_for_shutdown(process_name))
