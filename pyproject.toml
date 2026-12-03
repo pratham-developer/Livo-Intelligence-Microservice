@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "livo-intelligence-service"
 version = "0.1.0"
 description = "Asynchronous hotel review ingestion, multilingual topic discovery, and aggregate insights microservice for Livo."
-readme = "AGENTS.md"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "aio-pika>=9.4.0,<10.0.0",

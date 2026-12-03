@@ -8,7 +8,7 @@ WORKDIR /app
 
 RUN groupadd --system appgroup && useradd --system --gid appgroup appuser
 
-COPY pyproject.toml AGENTS.md ./
+COPY pyproject.toml README.md ./
 COPY src ./src
 
 RUN pip install --upgrade pip && pip install .
