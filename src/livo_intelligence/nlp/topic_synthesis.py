@@ -3,6 +3,7 @@
 import json
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -21,17 +22,19 @@ from livo_intelligence.nlp.sentiment import (
 _MAX_FALLBACK_SNIPPETS = 40
 
 _CLUSTER_SYNTHESIS_SYSTEM_PROMPT = (
-    "You group and summarize hotel review themes discovered across English and Hinglish "
+    "You name and summarize hotel review themes discovered across English and Hinglish "
     "guest reviews. Given numbered clusters with representative snippets and sentiment "
-    "counts, consolidate redundant or polarity-split clusters covering the same theme "
-    "(for example positive and negative general stay feedback) into clear, distinct English "
-    "Topics (aim for 3 to 7 Topics while keeping genuinely separate hotel aspects such as "
-    "cleanliness, staff, room comfort, dining, connectivity, or noise distinct). Assign "
-    "every input clusterId to exactly one Topic, include a concise Topic name (2-4 words), "
-    "short description, and 1-2 sentence neutral analytical summary reflecting the combined "
-    "sentiments. Do NOT mention individual review IDs. Respond ONLY with compact single-line "
-    "JSON (no indentation or extra whitespace) matching "
-    '{"topics":[{"clusterIds":[<int>,...],"name":"...","description":"...","summary":"..."}]}.'
+    "counts, default to one English Topic per cluster. ONLY merge two or more clusterIds "
+    "when they genuinely cover the exact same theme (such as polarity-split general stay "
+    "reviews like 'Nice stay' and 'Stay was mediocre'). NEVER collapse distinct hotel "
+    "aspects (such as cleanliness, staff, room comfort, dining, connectivity, value, or "
+    "maintenance) or merge everything into 1-2 catch-all Topics; preserve 3 to 7 distinct "
+    "Topics whenever 3 or more clusters exist. Assign every input clusterId to exactly one "
+    "Topic with a concise name (2-4 words), short description, and 1-2 sentence neutral "
+    "analytical summary reflecting the sentiment counts. Do NOT mention individual review "
+    "IDs. Respond ONLY with compact single-line JSON (no indentation or extra whitespace) "
+    'matching {"topics":[{"clusterIds":[<int>,...],"name":"...",'
+    '"description":"...","summary":"..."}]}.'
 )
 
 _FALLBACK_DISCOVERY_SYSTEM_PROMPT = (
@@ -64,14 +67,14 @@ class _TopicTextFields(BaseModel):
         return _require_non_blank(value)
 
 
-class _SynthesizedClusterItem(_TopicTextFields):
-    cluster_ids: list[int] = Field(alias="clusterIds", min_length=1)
+class _SynthesizedTopicItem(_TopicTextFields):
+    cluster_ids: list[Annotated[int, Field(ge=0)]] = Field(alias="clusterIds", min_length=1)
 
 
 class _ClusterSynthesisResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    topics: list[_SynthesizedClusterItem] = Field(min_length=1)
+    topics: list[_SynthesizedTopicItem] = Field(min_length=1)
 
 
 class _FallbackTopicItem(_TopicTextFields):
@@ -175,13 +178,13 @@ async def _synthesize_from_clusters(
     drafts: list[_TopicDraft] = []
     for item in parsed.topics:
         merged_snippets: list[Snippet] = []
-        for cid in item.cluster_ids:
-            matched_cluster = cluster_by_id.get(cid)
-            if matched_cluster is None or cid in seen_cluster_ids:
+        for cluster_id in item.cluster_ids:
+            matched_cluster = cluster_by_id.get(cluster_id)
+            if matched_cluster is None or cluster_id in seen_cluster_ids:
                 raise LLMOutputValidationError(
-                    f"Unexpected or duplicate clusterId {cid} in synthesis output."
+                    f"Unexpected or duplicate clusterId {cluster_id} in synthesis output."
                 )
-            seen_cluster_ids.add(cid)
+            seen_cluster_ids.add(cluster_id)
             merged_snippets.extend(matched_cluster.snippets)
         merged_aggregate = aggregate_snippets_sentiment(merged_snippets, snippet_sentiments)
         drafts.append(_TopicDraft(text=item, aggregate=merged_aggregate))

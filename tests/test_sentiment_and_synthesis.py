@@ -393,6 +393,30 @@ async def test_synthesize_topics_consolidates_merged_clusters_and_deduplicates_r
                 "summary": "Tasty breakfast.",
             },
         ],
+        # Intra-topic duplicate [0, 0]
+        [
+            {
+                "clusterIds": [0, 0],
+                "name": "Cleanliness",
+                "description": "Room hygiene",
+                "summary": "Clean rooms.",
+            },
+            {
+                "clusterIds": [1],
+                "name": "Dining",
+                "description": "Food quality",
+                "summary": "Tasty breakfast.",
+            },
+        ],
+        # Empty clusterIds
+        [
+            {
+                "clusterIds": [],
+                "name": "Cleanliness",
+                "description": "Room hygiene",
+                "summary": "Clean rooms.",
+            }
+        ],
     ],
 )
 async def test_synthesize_topics_enforces_strict_cluster_partition(
@@ -440,27 +464,21 @@ async def test_analyze_hotel_corpus_consolidates_clusters_end_to_end() -> None:
 
     reviews: list[ReviewInput] = []
     vectors: dict[str, list[float]] = {}
-    for i in range(6):
-        text = f"The stay was great {i}"
-        reviews.append(ReviewInput(review_id=f"p-{i}", hotel_id="h1", rating=5, content=text))
-        vec = [0.0] * 12
-        vec[0] = 1.0
-        vec[1] = 0.01 * i
-        vectors[text] = vec
-    for i in range(5):
-        text = f"The stay was disappointing {i}"
-        reviews.append(ReviewInput(review_id=f"n-{i}", hotel_id="h1", rating=2, content=text))
-        vec = [0.0] * 12
-        vec[4] = 1.0
-        vec[5] = 0.01 * i
-        vectors[text] = vec
-    for i in range(5):
-        text = f"Room cleanliness was spotless {i}"
-        reviews.append(ReviewInput(review_id=f"c-{i}", hotel_id="h1", rating=5, content=text))
-        vec = [0.0] * 12
-        vec[8] = 1.0
-        vec[9] = 0.01 * i
-        vectors[text] = vec
+    groups = (
+        ("p", 5, "The stay was great", 6, 0),
+        ("n", 2, "The stay was disappointing", 5, 4),
+        ("c", 5, "Room cleanliness was spotless", 5, 8),
+    )
+    for prefix, rating, phrase, count, axis in groups:
+        for i in range(count):
+            text = f"{phrase} {i}"
+            reviews.append(
+                ReviewInput(review_id=f"{prefix}-{i}", hotel_id="h1", rating=rating, content=text)
+            )
+            vec = [0.0] * 12
+            vec[axis] = 1.0
+            vec[axis + 1] = 0.01 * i
+            vectors[text] = vec
 
     class LocalEncoder:
         model_name = "fake-encoder"
