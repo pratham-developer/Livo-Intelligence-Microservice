@@ -1,9 +1,10 @@
-"""Protected API routes for aggregate hotel review intelligence."""
+"""Protected API routes for aggregate Hotel Analysis."""
 
 import hmac
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, status
+from pydantic import SecretStr
 
 from livo_intelligence.api.schemas import (
     HotelAnalysisResponse,
@@ -11,19 +12,33 @@ from livo_intelligence.api.schemas import (
     build_analysis_response,
     build_status_response,
 )
-from livo_intelligence.db.analysis_store import AnalysisReadStore
+from livo_intelligence.db.analysis_store import AnalysisReadStore, AnalysisStoreError
+from livo_intelligence.domain import HotelAnalysisSnapshot
 
 NonBlankHotelId = Annotated[str, Path(min_length=1, pattern=r".*\S.*")]
 
 
-def build_insights_router(
+async def _load_snapshot(
+    analysis_store: AnalysisReadStore,
+    hotel_id: str,
+) -> HotelAnalysisSnapshot:
+    try:
+        return await analysis_store.get_hotel_analysis(hotel_id)
+    except AnalysisStoreError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Hotel analysis storage is temporarily unavailable.",
+        ) from exc
+
+
+def build_analysis_router(
     *,
     analysis_store: AnalysisReadStore,
-    expected_api_key: str,
+    expected_api_key: SecretStr,
     min_reviews_required: int,
 ) -> APIRouter:
-    """Build the internal-key-protected /api/v1 insights router."""
-    expected_bytes = expected_api_key.encode("utf-8")
+    """Build the internal-key-protected /api/v1 Hotel Analysis router."""
+    expected_bytes = expected_api_key.get_secret_value().encode("utf-8")
 
     async def require_internal_key(
         x_internal_api_key: Annotated[str | None, Header(alias="X-Internal-API-Key")] = None,
@@ -39,7 +54,7 @@ def build_insights_router(
 
     router = APIRouter(
         prefix="/api/v1",
-        tags=["insights"],
+        tags=["analysis"],
         dependencies=[Depends(require_internal_key)],
     )
 
@@ -50,7 +65,7 @@ def build_insights_router(
     async def get_hotel_analysis(
         hotel_id: Annotated[NonBlankHotelId, Path(alias="hotelId")],
     ) -> HotelAnalysisResponse:
-        snapshot = await analysis_store.get_hotel_insight(hotel_id)
+        snapshot = await _load_snapshot(analysis_store, hotel_id)
         return build_analysis_response(
             hotel_id,
             snapshot,
@@ -64,7 +79,7 @@ def build_insights_router(
     async def get_hotel_analysis_status(
         hotel_id: Annotated[NonBlankHotelId, Path(alias="hotelId")],
     ) -> HotelAnalysisStatusResponse:
-        snapshot = await analysis_store.get_hotel_insight(hotel_id)
+        snapshot = await _load_snapshot(analysis_store, hotel_id)
         return build_status_response(
             hotel_id,
             snapshot,

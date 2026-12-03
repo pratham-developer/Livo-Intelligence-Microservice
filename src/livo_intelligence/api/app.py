@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from pymongo import MongoClient
 
-from livo_intelligence.api.routes import build_insights_router
+from livo_intelligence.api.routes import build_analysis_router
 from livo_intelligence.config import ServiceSettings
 from livo_intelligence.db.analysis_store import AnalysisReadStore, MongoAnalysisReadStore
 from livo_intelligence.probes import ReadinessCheck, default_readiness_checks
@@ -50,7 +50,7 @@ def create_app(
 ) -> FastAPI:
     """Create a configured FastAPI application, failing closed on missing API key."""
     resolved_settings = settings or ServiceSettings()
-    api_key = resolved_settings.require_internal_api_key().get_secret_value()
+    api_key = resolved_settings.require_internal_api_key()
 
     owned_mongo_client: MongoClient[Mapping[str, Any]] | None = None
     if analysis_store is None:
@@ -113,7 +113,7 @@ def create_app(
         return JSONResponse(status_code=http_status, content=body.model_dump())
 
     app.include_router(
-        build_insights_router(
+        build_analysis_router(
             analysis_store=resolved_store,
             expected_api_key=api_key,
             min_reviews_required=resolved_settings.min_reviews_for_analysis,

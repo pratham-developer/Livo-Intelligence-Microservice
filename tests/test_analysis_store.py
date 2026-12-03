@@ -2,8 +2,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 import mongomock
+import pytest
 
-from livo_intelligence.db.analysis_store import MongoAnalysisReadStore
+from livo_intelligence.db.analysis_store import AnalysisStoreError, MongoAnalysisReadStore
 
 
 def _mock_db() -> Any:
@@ -31,16 +32,16 @@ async def test_ensure_indexes_is_idempotent() -> None:
     )
 
 
-async def test_get_hotel_insight_returns_empty_snapshot_for_unknown_hotel() -> None:
+async def test_get_hotel_analysis_returns_empty_snapshot_for_unknown_hotel() -> None:
     store = MongoAnalysisReadStore(_mock_db())
 
-    snapshot = await store.get_hotel_insight("hotel-unknown")
+    snapshot = await store.get_hotel_analysis("hotel-unknown")
 
     assert snapshot.state is None
     assert snapshot.analysis is None
 
 
-async def test_get_hotel_insight_selects_published_generation_only() -> None:
+async def test_get_hotel_analysis_selects_published_generation_only() -> None:
     db = _mock_db()
     now = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
 
@@ -101,7 +102,7 @@ async def test_get_hotel_insight_selects_published_generation_only() -> None:
     )
 
     store = MongoAnalysisReadStore(db)
-    snapshot = await store.get_hotel_insight("hotel-7")
+    snapshot = await store.get_hotel_analysis("hotel-7")
 
     assert snapshot.state is not None
     assert snapshot.state.status == "PROCESSING"
@@ -110,3 +111,21 @@ async def test_get_hotel_insight_selects_published_generation_only() -> None:
     assert snapshot.analysis.generation == 2
     assert len(snapshot.analysis.topics) == 1
     assert snapshot.analysis.topics[0].name == "Cleanliness"
+
+
+async def test_get_hotel_analysis_raises_store_error_when_published_generation_missing() -> None:
+    db = _mock_db()
+    db["hotel_clustering_state"].insert_one(
+        {
+            "_id": "hotel-broken",
+            "latestSeq": 20,
+            "totalReviewCount": 20,
+            "pendingReviewCount": 0,
+            "status": "IDLE",
+            "publishedGeneration": 1,
+        }
+    )
+    store = MongoAnalysisReadStore(db)
+
+    with pytest.raises(AnalysisStoreError, match="missing"):
+        await store.get_hotel_analysis("hotel-broken")

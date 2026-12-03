@@ -1,4 +1,4 @@
-"""Core domain models and aggregate-only insight schemas."""
+"""Core domain models and aggregate-only Hotel Analysis schemas."""
 
 from datetime import datetime
 from typing import Literal
@@ -21,13 +21,27 @@ AnalysisStatus = Literal[
 ]
 
 
-class DomainModel(BaseModel):
-    """Base Pydantic model supporting camelCase aliases and strict assignment."""
+class MongoDocumentModel(BaseModel):
+    """Base Pydantic model for MongoDB records allowing schema evolution."""
 
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+    model_config = ConfigDict(
+        populate_by_name=True,
+        extra="ignore",
+        validate_assignment=True,
+    )
 
 
-class SentimentCounts(DomainModel):
+class ApiResponseModel(BaseModel):
+    """Base Pydantic model for strict outbound API contracts."""
+
+    model_config = ConfigDict(
+        populate_by_name=True,
+        extra="forbid",
+        validate_assignment=True,
+    )
+
+
+class SentimentCounts(MongoDocumentModel):
     """Aggregate sentiment counts for a discovered Topic."""
 
     positive: int = Field(ge=0)
@@ -35,7 +49,7 @@ class SentimentCounts(DomainModel):
     negative: int = Field(ge=0)
 
 
-class TopicSummary(DomainModel):
+class TopicSummary(MongoDocumentModel):
     """Aggregate-only Topic summary without review IDs or raw comments."""
 
     topic_id: str = Field(alias="topicId", min_length=1)
@@ -52,7 +66,7 @@ class TopicSummary(DomainModel):
     )
 
 
-class HotelAnalysisDocument(DomainModel):
+class HotelAnalysisDocument(MongoDocumentModel):
     """Published Hotel Analysis document stored in hotel_analyses."""
 
     id: str = Field(alias="_id", min_length=1)
@@ -60,15 +74,15 @@ class HotelAnalysisDocument(DomainModel):
     analysis_schema_version: int = Field(default=1, alias="analysisSchemaVersion", ge=1)
     generation: int = Field(ge=1)
     generated_at: datetime = Field(alias="generatedAt")
-    review_watermark: int = Field(alias="reviewWatermark", ge=1)
+    review_watermark: int | None = Field(default=None, alias="reviewWatermark", ge=1)
     review_count: int = Field(alias="reviewCount", ge=0)
-    algorithm_version: str = Field(alias="algorithmVersion", min_length=1)
-    embedding_model: str = Field(alias="embeddingModel", min_length=1)
-    llm_model: str = Field(alias="llmModel", min_length=1)
+    algorithm_version: str | None = Field(default=None, alias="algorithmVersion")
+    embedding_model: str | None = Field(default=None, alias="embeddingModel")
+    llm_model: str | None = Field(default=None, alias="llmModel")
     topics: list[TopicSummary] = Field(default_factory=list)
 
 
-class HotelClusteringStateDocument(DomainModel):
+class HotelClusteringStateDocument(MongoDocumentModel):
     """Operational per-Hotel Clustering State stored in hotel_clustering_state."""
 
     hotel_id: str = Field(alias="_id", min_length=1)
@@ -85,8 +99,18 @@ class HotelClusteringStateDocument(DomainModel):
     failed_at: datetime | None = Field(default=None, alias="failedAt")
 
 
-class HotelInsightSnapshot(BaseModel):
+class HotelAnalysisSnapshot(BaseModel):
     """Combined read snapshot of a Hotel's Clustering State and published Hotel Analysis."""
 
     state: HotelClusteringStateDocument | None = None
     analysis: HotelAnalysisDocument | None = None
+
+    def resolve_status(self, *, min_reviews_required: int) -> AnalysisStatus:
+        """Determine the user-facing analysis status from state and published Generation."""
+        if self.analysis is not None:
+            return "READY"
+        if self.state is None or self.state.total_review_count < min_reviews_required:
+            return "INSUFFICIENT_DATA"
+        if self.state.status == "IDLE":
+            return "PENDING"
+        return self.state.status

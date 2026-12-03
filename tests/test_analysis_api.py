@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import mongomock
+import pytest
 from fastapi.testclient import TestClient
 
 from livo_intelligence.api.app import create_app
@@ -98,7 +99,35 @@ def test_hotel_below_threshold_returns_200_insufficient_data_with_count() -> Non
     assert body["topics"] == []
 
 
-def test_published_analysis_returns_aggregate_topics_only() -> None:
+@pytest.mark.parametrize("lifecycle_status", ["PENDING", "PROCESSING", "FAILED"])
+def test_hotel_above_threshold_without_published_generation_exposes_lifecycle_status(
+    lifecycle_status: str,
+) -> None:
+    client, db = _make_client()
+    db["hotel_clustering_state"].insert_one(
+        {
+            "_id": "hotel-first-run",
+            "latestSeq": 18,
+            "totalReviewCount": 18,
+            "pendingReviewCount": 18,
+            "status": lifecycle_status,
+            "requestedGeneration": 1,
+            "publishedGeneration": None,
+        }
+    )
+
+    with client:
+        response = client.get("/api/v1/hotels/hotel-first-run/analysis", headers=AUTH_HEADERS)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == lifecycle_status
+    assert body["refreshStatus"] == lifecycle_status
+    assert body["generation"] is None
+    assert body["topics"] == []
+
+
+def test_published_analysis_returns_aggregate_topics_and_strips_raw_review_fields() -> None:
     client, db = _make_client()
     generated_at = datetime(2026, 12, 3, 8, 30, tzinfo=UTC)
 
@@ -138,6 +167,8 @@ def test_published_analysis_returns_aggregate_topics_only() -> None:
                     "sentiment": {"positive": 3, "neutral": 2, "negative": 6},
                     "sentimentLabel": "Mostly negative",
                     "positiveSentimentPercentage": 27.3,
+                    "reviewIds": ["review-1", "review-2"],
+                    "rawComments": ["Wifi didn't work"],
                 }
             ],
         }
@@ -167,10 +198,12 @@ def test_published_analysis_returns_aggregate_topics_only() -> None:
     }
 
 
-def test_serves_previous_published_generation_while_refresh_processing_or_failed() -> None:
+@pytest.mark.parametrize("in_flight_status", ["PENDING", "PROCESSING", "FAILED"])
+def test_serves_previous_published_generation_across_pending_processing_and_failed(
+    in_flight_status: str,
+) -> None:
     client, db = _make_client()
     generated_at = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
-    failed_at = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
 
     db["hotel_analyses"].insert_one(
         {
@@ -206,53 +239,51 @@ def test_serves_previous_published_generation_while_refresh_processing_or_failed
             "totalReviewCount": 52,
             "analyzedReviewCount": 40,
             "pendingReviewCount": 12,
-            "status": "PROCESSING",
+            "status": in_flight_status,
             "requestedGeneration": 3,
             "publishedGeneration": 2,
             "lastClusteredAt": generated_at,
+            "lastError": "Groq rate limit exceeded" if in_flight_status == "FAILED" else None,
         }
     )
 
     with client:
-        processing_resp = client.get("/api/v1/hotels/hotel-9/analysis", headers=AUTH_HEADERS)
-        assert processing_resp.status_code == 200
-        processing_body = processing_resp.json()
-        assert processing_body["status"] == "READY"
-        assert processing_body["refreshStatus"] == "PROCESSING"
-        assert processing_body["generation"] == 2
-        assert processing_body["topics"][0]["name"] == "Cleanliness"
+        analysis_resp = client.get("/api/v1/hotels/hotel-9/analysis", headers=AUTH_HEADERS)
+        status_resp = client.get("/api/v1/hotels/hotel-9/analysis/status", headers=AUTH_HEADERS)
 
-        db["hotel_clustering_state"].update_one(
-            {"_id": "hotel-9"},
-            {
-                "$set": {
-                    "status": "FAILED",
-                    "lastError": "Groq rate limit exceeded",
-                    "failedAt": failed_at,
-                }
-            },
-        )
+    assert analysis_resp.status_code == 200
+    analysis_body = analysis_resp.json()
+    assert analysis_body["status"] == "READY"
+    assert analysis_body["refreshStatus"] == in_flight_status
+    assert analysis_body["generation"] == 2
+    assert analysis_body["topics"][0]["name"] == "Cleanliness"
 
-        failed_analysis_resp = client.get(
-            "/api/v1/hotels/hotel-9/analysis", headers=AUTH_HEADERS
-        )
-        failed_status_resp = client.get(
-            "/api/v1/hotels/hotel-9/analysis/status", headers=AUTH_HEADERS
-        )
-
-    assert failed_analysis_resp.status_code == 200
-    assert failed_analysis_resp.json()["status"] == "READY"
-    assert failed_analysis_resp.json()["refreshStatus"] == "FAILED"
-    assert failed_analysis_resp.json()["generation"] == 2
-
-    assert failed_status_resp.status_code == 200
-    status_body = failed_status_resp.json()
+    assert status_resp.status_code == 200
+    status_body = status_resp.json()
     assert status_body["status"] == "READY"
-    assert status_body["refreshStatus"] == "FAILED"
+    assert status_body["refreshStatus"] == in_flight_status
     assert status_body["publishedGeneration"] == 2
     assert status_body["requestedGeneration"] == 3
     assert status_body["pendingReviewCount"] == 12
-    assert status_body["lastError"] == "Groq rate limit exceeded"
+
+
+def test_corrupted_published_generation_returns_503() -> None:
+    client, db = _make_client()
+    db["hotel_clustering_state"].insert_one(
+        {
+            "_id": "hotel-corrupt",
+            "latestSeq": 20,
+            "totalReviewCount": 20,
+            "pendingReviewCount": 0,
+            "status": "IDLE",
+            "publishedGeneration": 1,
+        }
+    )
+
+    with client:
+        response = client.get("/api/v1/hotels/hotel-corrupt/analysis", headers=AUTH_HEADERS)
+
+    assert response.status_code == 503
 
 
 def test_lifespan_ensures_mongodb_indexes_on_startup() -> None:
