@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
+from livo_intelligence.config import ServiceSettings
 from livo_intelligence.db.clustering_store import MongoClusteringStore
 from livo_intelligence.domain import HotelAnalysisDocument, ReclusterRequestedEvent
 from livo_intelligence.messaging.publisher import ReclusterPublishError
@@ -16,6 +17,7 @@ from livo_intelligence.workers.clustering_worker import (
     ClusteringWorkerProcessor,
     handle_recluster_message,
     run_periodic_refresh_sweep,
+    setup_clustering_channel,
 )
 
 
@@ -270,3 +272,68 @@ async def test_periodic_refresh_sweep_enqueues_stale_hotels_and_reverts_on_publi
     assert len(ok_pub.events) == 1
     assert ok_pub.events[0].hotel_id == "hotel-stale"
     assert ok_pub.events[0].generation == 2
+
+
+async def test_worker_marks_failed_and_dlqs_on_unexpected_encoder_error(mock_db: Any) -> None:
+    class ExplodingEncoder:
+        model_name = "broken-encoder"
+
+        def encode(self, texts: Sequence[str]) -> NDArray[np.float32]:
+            raise RuntimeError("HF weights missing")
+
+    _seed_pending_hotel(mock_db, hotel_id="hotel-enc-fail", generation=1)
+    processor = ClusteringWorkerProcessor(
+        store=MongoClusteringStore(mock_db),
+        encoder=ExplodingEncoder(),
+        llm_provider=FakeLLMProvider(),
+    )
+
+    msg = FakeIncomingJobMessage(_job_payload(hotel_id="hotel-enc-fail", generation=1))
+    await handle_recluster_message(msg, processor)
+
+    assert msg.outcome == "reject:requeue=False"
+    state = mock_db["hotel_clustering_state"].find_one({"_id": "hotel-enc-fail"})
+    assert state["status"] == "FAILED"
+    assert "HF weights missing" in state["lastError"]
+
+
+async def test_setup_clustering_channel_enforces_prefetch_one() -> None:
+    class StubQueue:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def bind(self, exchange: Any, routing_key: str) -> None:
+            return None
+
+    class StubExchange:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class StubChannel:
+        def __init__(self) -> None:
+            self.prefetch: int | None = None
+
+        async def set_qos(self, *, prefetch_count: int) -> None:
+            self.prefetch = prefetch_count
+
+        async def declare_exchange(self, name: str, *args: Any, **kwargs: Any) -> StubExchange:
+            return StubExchange(name)
+
+        async def declare_queue(self, name: str, *args: Any, **kwargs: Any) -> StubQueue:
+            return StubQueue(name)
+
+    class StubConnection:
+        def __init__(self) -> None:
+            self.channel_obj = StubChannel()
+
+        async def channel(self, *, publisher_confirms: bool = False) -> StubChannel:
+            return self.channel_obj
+
+    conn = StubConnection()
+    channel, queue, _publisher = await setup_clustering_channel(
+        conn,  # type: ignore[arg-type]
+        ServiceSettings(_env_file=None),
+    )
+
+    assert channel.prefetch == 1  # type: ignore[attr-defined]
+    assert queue.name == "hotel.recluster.msg.queue"

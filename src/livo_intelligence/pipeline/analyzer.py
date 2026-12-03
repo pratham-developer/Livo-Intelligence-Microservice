@@ -32,8 +32,13 @@ def _cluster_cpu_stage(
     return snippets, clustering_result
 
 
-def _validate_topics(topics: Sequence[TopicSummary]) -> None:
+def _validate_topics(topics: Sequence[TopicSummary], *, review_count: int) -> None:
     for topic in topics:
+        if topic.review_count > review_count:
+            raise AnalysisValidationError(
+                f"Topic '{topic.name}' reviewCount ({topic.review_count}) exceeds "
+                f"analyzed corpus size ({review_count})."
+            )
         sentiment_sum = (
             topic.sentiment.positive + topic.sentiment.neutral + topic.sentiment.negative
         )
@@ -62,6 +67,11 @@ async def analyze_hotel_corpus(
             f"Hotel {hotel_id} has {len(reviews)} reviews, below minimum "
             f"{cfg.min_reviews_for_analysis}."
         )
+    if watermark_seq < len(reviews):
+        raise AnalysisValidationError(
+            f"Hotel {hotel_id} watermark_seq ({watermark_seq}) is smaller than loaded "
+            f"review count ({len(reviews)})."
+        )
 
     snippets, clustering_result = await asyncio.to_thread(
         _cluster_cpu_stage,
@@ -85,7 +95,7 @@ async def analyze_hotel_corpus(
             llm_provider=llm_provider,
             generation=generation,
         )
-        _validate_topics(topics)
+        _validate_topics(topics, review_count=len(reviews))
 
     return HotelAnalysisDocument(
         id=f"{hotel_id}:gen:{generation}",

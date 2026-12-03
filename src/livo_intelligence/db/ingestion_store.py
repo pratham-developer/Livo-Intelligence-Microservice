@@ -9,10 +9,11 @@ from uuid import uuid4
 
 import structlog
 from pydantic import ValidationError
-from pymongo import ASCENDING, ReturnDocument
+from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
+from livo_intelligence.db.indexes import ensure_all_indexes
 from livo_intelligence.domain import (
     HotelClusteringStateDocument,
     IngestionOutcome,
@@ -97,14 +98,7 @@ class MongoReviewIngestionStore:
 
         def _create() -> None:
             try:
-                self._reviews.create_index(
-                    [("hotelId", ASCENDING), ("seq", ASCENDING)],
-                    name="idx_reviews_hotel_seq",
-                )
-                self._states.create_index(
-                    [("status", ASCENDING), ("lastClusteredAt", ASCENDING)],
-                    name="idx_state_status_last_clustered",
-                )
+                ensure_all_indexes(self._reviews.database)
             except PyMongoError as exc:
                 _logger.error("ingestion_store.ensure_indexes_failed", exc_info=True)
                 raise IngestionStoreError("Failed to initialize ingestion indexes.") from exc

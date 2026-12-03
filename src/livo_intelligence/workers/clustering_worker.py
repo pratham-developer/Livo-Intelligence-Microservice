@@ -32,9 +32,8 @@ from livo_intelligence.messaging.publisher import (
 from livo_intelligence.messaging.topology import declare_recluster_topology
 from livo_intelligence.nlp.clustering import ClusteringConfig
 from livo_intelligence.nlp.embeddings import EmbeddingEncoder, create_embedding_encoder
-from livo_intelligence.nlp.llm import LLMProvider, LLMProviderError, create_llm_provider
-from livo_intelligence.nlp.sentiment import LLMOutputValidationError
-from livo_intelligence.pipeline.analyzer import AnalysisValidationError, analyze_hotel_corpus
+from livo_intelligence.nlp.llm import LLMProvider, create_llm_provider
+from livo_intelligence.pipeline.analyzer import analyze_hotel_corpus
 
 _logger = structlog.get_logger(__name__)
 
@@ -57,7 +56,41 @@ class ClusteringWorkerProcessor:
         self._clustering_config = clustering_config or ClusteringConfig()
         self._llm_batch_size = llm_batch_size
 
-    async def process_raw_message(self, body: bytes) -> DeliveryAction:
+    async def _fail_and_reject(
+        self,
+        *,
+        hotel_id: str,
+        generation: int,
+        exc: Exception,
+    ) -> DeliveryAction:
+        _logger.error(
+            "clustering_worker.job_failed",
+            hotel_id=hotel_id,
+            generation=generation,
+            error=str(exc),
+            exc_info=True,
+        )
+        try:
+            await self._store.mark_job_failed(
+                hotel_id=hotel_id,
+                generation=generation,
+                error_message=str(exc),
+            )
+        except ClusteringStoreError:
+            _logger.error(
+                "clustering_worker.mark_job_failed_error",
+                hotel_id=hotel_id,
+                generation=generation,
+                exc_info=True,
+            )
+        return "reject_dlq"
+
+    async def process_raw_message(
+        self,
+        body: bytes,
+        *,
+        redelivered: bool = False,
+    ) -> DeliveryAction:
         """Claim job, execute watermarked pipeline, and publish or fail safely."""
         try:
             event = ReclusterRequestedEvent.model_validate_json(body.decode("utf-8"))
@@ -70,14 +103,20 @@ class ClusteringWorkerProcessor:
                 hotel_id=event.hotel_id,
                 generation=event.generation,
             )
-        except ClusteringStoreError:
-            _logger.warning(
-                "clustering_worker.claim_store_error",
+        except ClusteringStoreError as exc:
+            if not redelivered:
+                _logger.warning(
+                    "clustering_worker.claim_store_requeue",
+                    hotel_id=event.hotel_id,
+                    generation=event.generation,
+                    exc_info=True,
+                )
+                return "requeue"
+            return await self._fail_and_reject(
                 hotel_id=event.hotel_id,
                 generation=event.generation,
-                exc_info=True,
+                exc=exc,
             )
-            return "requeue"
 
         if claimed is None:
             _logger.info(
@@ -115,36 +154,12 @@ class ClusteringWorkerProcessor:
                 topic_count=len(analysis.topics),
             )
             return "ack"
-        except (LLMProviderError, LLMOutputValidationError, AnalysisValidationError) as exc:
-            _logger.error(
-                "clustering_worker.pipeline_failed",
+        except Exception as exc:
+            return await self._fail_and_reject(
                 hotel_id=claimed.hotel_id,
                 generation=claimed.generation,
-                error=str(exc),
-                exc_info=True,
+                exc=exc,
             )
-            with contextlib.suppress(ClusteringStoreError):
-                await self._store.mark_job_failed(
-                    hotel_id=claimed.hotel_id,
-                    generation=claimed.generation,
-                    error_message=str(exc),
-                )
-            return "reject_dlq"
-        except ClusteringStoreError as exc:
-            _logger.error(
-                "clustering_worker.store_failed",
-                hotel_id=claimed.hotel_id,
-                generation=claimed.generation,
-                error=str(exc),
-                exc_info=True,
-            )
-            with contextlib.suppress(ClusteringStoreError):
-                await self._store.mark_job_failed(
-                    hotel_id=claimed.hotel_id,
-                    generation=claimed.generation,
-                    error_message=str(exc),
-                )
-            return "reject_dlq"
 
 
 async def handle_recluster_message(
@@ -170,10 +185,23 @@ async def run_periodic_refresh_sweep(
             await publisher.publish_recluster_requested(event)
             enqueued += 1
         except ReclusterPublishError:
-            with contextlib.suppress(ClusteringStoreError):
+            _logger.warning(
+                "clustering_worker.periodic_publish_failed",
+                hotel_id=event.hotel_id,
+                generation=event.generation,
+                exc_info=True,
+            )
+            try:
                 await store.revert_idle_pending_transition(
                     hotel_id=event.hotel_id,
                     generation=event.generation,
+                )
+            except ClusteringStoreError:
+                _logger.error(
+                    "clustering_worker.periodic_revert_failed",
+                    hotel_id=event.hotel_id,
+                    generation=event.generation,
+                    exc_info=True,
                 )
     return enqueued
 
@@ -202,6 +230,21 @@ async def _periodic_sweep_loop(
             await asyncio.wait_for(stop_event.wait(), timeout=float(interval_seconds))
 
 
+async def setup_clustering_channel(
+    connection: aio_pika.abc.AbstractConnection,
+    settings: ServiceSettings,
+) -> tuple[aio_pika.abc.AbstractChannel, aio_pika.abc.AbstractQueue, RabbitMQReclusterPublisher]:
+    """Configure channel QoS=1, declare reclustering topology, and return queue + publisher."""
+    channel = await connection.channel(publisher_confirms=True)
+    await channel.set_qos(prefetch_count=1)
+    topology = await declare_recluster_topology(channel, settings)
+    publisher = RabbitMQReclusterPublisher(
+        exchange=topology.exchange,
+        routing_key=settings.rabbitmq_recluster_routing_key,
+    )
+    return channel, topology.queue, publisher
+
+
 async def run_clustering_worker(settings: ServiceSettings) -> None:
     """Run the clustering worker with prefetch=1 and the hourly 15-day refresh loop."""
     encoder = create_embedding_encoder(settings)
@@ -225,14 +268,7 @@ async def run_clustering_worker(settings: ServiceSettings) -> None:
 
     sweep_task: asyncio.Task[None] | None = None
     try:
-        channel = await connection.channel(publisher_confirms=True)
-        await channel.set_qos(prefetch_count=1)
-        topology = await declare_recluster_topology(channel, settings)
-
-        publisher = RabbitMQReclusterPublisher(
-            exchange=topology.exchange,
-            routing_key=settings.rabbitmq_recluster_routing_key,
-        )
+        _channel, queue, publisher = await setup_clustering_channel(connection, settings)
         processor = ClusteringWorkerProcessor(
             store=store,
             encoder=encoder,
@@ -244,9 +280,18 @@ async def run_clustering_worker(settings: ServiceSettings) -> None:
         )
 
         async def _on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
-            await handle_recluster_message(message, processor)
+            action = await processor.process_raw_message(
+                message.body,
+                redelivered=bool(message.redelivered),
+            )
+            if action == "ack":
+                await message.ack()
+            elif action == "reject_dlq":
+                await message.reject(requeue=False)
+            else:
+                await message.nack(requeue=True)
 
-        consumer_tag = await topology.queue.consume(_on_message)
+        consumer_tag = await queue.consume(_on_message)
         sweep_task = asyncio.create_task(
             _periodic_sweep_loop(
                 store=store,
@@ -263,7 +308,7 @@ async def run_clustering_worker(settings: ServiceSettings) -> None:
             embedding_model=encoder.model_name,
         )
         await stop_event.wait()
-        await topology.queue.cancel(consumer_tag)
+        await queue.cancel(consumer_tag)
         _logger.info("clustering_worker.stopped")
     finally:
         stop_event.set()

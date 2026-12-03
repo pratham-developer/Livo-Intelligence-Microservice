@@ -6,10 +6,10 @@ from typing import Any, Protocol
 
 import structlog
 from pydantic import ValidationError
-from pymongo import ASCENDING, DESCENDING
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
+from livo_intelligence.db.indexes import ensure_all_indexes
 from livo_intelligence.domain import (
     HotelAnalysisDocument,
     HotelAnalysisSnapshot,
@@ -47,15 +47,7 @@ class MongoAnalysisReadStore:
 
         def _create() -> None:
             try:
-                self._analyses.create_index(
-                    [("hotelId", ASCENDING), ("generation", DESCENDING)],
-                    unique=True,
-                    name="idx_hotel_generation_unique",
-                )
-                self._states.create_index(
-                    [("status", ASCENDING), ("lastClusteredAt", ASCENDING)],
-                    name="idx_state_status_last_clustered",
-                )
+                ensure_all_indexes(self._analyses.database)
             except PyMongoError as exc:
                 _logger.error("analysis_store.ensure_indexes_failed", exc_info=True)
                 raise AnalysisStoreError("Failed to initialize MongoDB indexes.") from exc

@@ -9,10 +9,11 @@ from uuid import uuid4
 
 import structlog
 from pydantic import ValidationError
-from pymongo import ASCENDING, DESCENDING, ReturnDocument
+from pymongo import ASCENDING, ReturnDocument
 from pymongo.database import Database
-from pymongo.errors import PyMongoError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
+from livo_intelligence.db.indexes import ensure_all_indexes
 from livo_intelligence.domain import (
     HotelAnalysisDocument,
     HotelClusteringStateDocument,
@@ -117,24 +118,42 @@ class MongoClusteringStore:
 
         def _create() -> None:
             try:
-                self._reviews.create_index(
-                    [("hotelId", ASCENDING), ("seq", ASCENDING)],
-                    name="idx_reviews_hotel_seq",
-                )
-                self._states.create_index(
-                    [("status", ASCENDING), ("lastClusteredAt", ASCENDING)],
-                    name="idx_state_status_last_clustered",
-                )
-                self._analyses.create_index(
-                    [("hotelId", ASCENDING), ("generation", DESCENDING)],
-                    unique=True,
-                    name="idx_hotel_generation_unique",
-                )
+                ensure_all_indexes(self._reviews.database)
             except PyMongoError as exc:
                 _logger.error("clustering_store.ensure_indexes_failed", exc_info=True)
                 raise ClusteringStoreError("Failed to initialize clustering indexes.") from exc
 
         await asyncio.to_thread(_create)
+
+    def _contiguous_applied_watermark(
+        self,
+        *,
+        hotel_id: str,
+        last_clustered_seq: int,
+        latest_seq: int,
+    ) -> tuple[int, int]:
+        """Return (contiguous_watermark_seq, new_review_count) skipping unapplied tail gaps."""
+        applied_seqs = [
+            int(doc["seq"])
+            for doc in self._reviews.find(
+                {
+                    "hotelId": hotel_id,
+                    "stateApplied": True,
+                    "seq": {"$gt": last_clustered_seq, "$lte": latest_seq},
+                },
+                {"seq": 1},
+            ).sort("seq", ASCENDING)
+            if isinstance(doc.get("seq"), int)
+        ]
+        watermark = last_clustered_seq
+        count = 0
+        for seq in applied_seqs:
+            if seq == watermark + 1:
+                watermark = seq
+                count += 1
+            else:
+                break
+        return watermark, count
 
     async def claim_pending_job(
         self,
@@ -142,7 +161,7 @@ class MongoClusteringStore:
         hotel_id: str,
         generation: int,
     ) -> ClaimedClusteringJob | None:
-        """Atomically transition PENDING -> PROCESSING and capture latestSeq Watermark."""
+        """Atomically transition PENDING -> PROCESSING and capture contiguous Watermark."""
 
         def _claim() -> ClaimedClusteringJob | None:
             try:
@@ -165,20 +184,17 @@ class MongoClusteringStore:
                     return None
 
                 state = HotelClusteringStateDocument.model_validate(claimed)
-                watermark_seq = state.latest_seq
                 last_seq = state.last_clustered_seq or 0
-                new_count = self._reviews.count_documents(
-                    {
-                        "hotelId": hotel_id,
-                        "stateApplied": True,
-                        "seq": {"$gt": last_seq, "$lte": watermark_seq},
-                    }
+                watermark_seq, new_count = self._contiguous_applied_watermark(
+                    hotel_id=hotel_id,
+                    last_clustered_seq=last_seq,
+                    latest_seq=state.latest_seq,
                 )
                 return ClaimedClusteringJob(
                     hotel_id=hotel_id,
                     generation=generation,
                     watermark_seq=watermark_seq,
-                    watermarked_new_review_count=int(new_count),
+                    watermarked_new_review_count=new_count,
                 )
             except (PyMongoError, ValidationError) as exc:
                 _logger.error(
@@ -237,7 +253,7 @@ class MongoClusteringStore:
         analysis: HotelAnalysisDocument,
         watermarked_new_review_count: int,
     ) -> bool:
-        """Persist immutable Generation and atomically advance Clustering State."""
+        """Insert immutable Generation and atomically advance Clustering State."""
 
         def _publish() -> bool:
             try:
@@ -252,7 +268,12 @@ class MongoClusteringStore:
                     return False
 
                 payload = analysis.model_dump(by_alias=True)
-                self._analyses.replace_one({"_id": analysis.id}, payload, upsert=True)
+                try:
+                    self._analyses.insert_one(payload)
+                except DuplicateKeyError as exc:
+                    raise ClusteringStoreError(
+                        f"Generation {analysis.generation} already exists for {analysis.hotel_id}."
+                    ) from exc
 
                 updated = self._states.find_one_and_update(
                     {
@@ -292,6 +313,8 @@ class MongoClusteringStore:
                         }
                     )
                 return True
+            except ClusteringStoreError:
+                raise
             except PyMongoError as exc:
                 _logger.error(
                     "clustering_store.publish_failed",

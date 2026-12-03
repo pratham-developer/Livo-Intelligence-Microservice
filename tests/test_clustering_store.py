@@ -1,7 +1,9 @@
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from livo_intelligence.db.clustering_store import MongoClusteringStore
+import pytest
+
+from livo_intelligence.db.clustering_store import ClusteringStoreError, MongoClusteringStore
 from livo_intelligence.domain import HotelAnalysisDocument, SentimentCounts, TopicSummary
 
 
@@ -203,3 +205,66 @@ async def test_enqueue_stale_idle_hotels_triggers_only_hotels_older_than_cutoff(
     assert stale_state["status"] == "PENDING"
     assert stale_state["requestedGeneration"] == 2
     assert fresh_state["status"] == "IDLE"
+
+
+async def test_claim_caps_watermark_before_unapplied_tail_and_publish_is_immutable(
+    mock_db: Any,
+) -> None:
+    store = MongoClusteringStore(mock_db)
+    now = datetime(2026, 12, 3, 13, 0, tzinfo=UTC)
+    for seq in range(1, 16):
+        mock_db["hotel_reviews"].insert_one(
+            {
+                "_id": f"rev-{seq}",
+                "hotelId": "hotel-gap",
+                "rating": 5,
+                "content": f"Room clean {seq}",
+                "createdAt": now,
+                "ingestedAt": now,
+                "seq": seq,
+                "stateApplied": True,
+            }
+        )
+    # seq 16 is still mid-Step-2 (stateApplied=False)
+    mock_db["hotel_reviews"].insert_one(
+        {
+            "_id": "rev-16",
+            "hotelId": "hotel-gap",
+            "rating": 4,
+            "content": "In flight",
+            "createdAt": now,
+            "ingestedAt": now,
+            "seq": 16,
+            "stateApplied": False,
+        }
+    )
+    mock_db["hotel_clustering_state"].insert_one(
+        {
+            "_id": "hotel-gap",
+            "latestSeq": 16,
+            "lastClusteredSeq": None,
+            "totalReviewCount": 16,
+            "analyzedReviewCount": None,
+            "pendingReviewCount": 16,
+            "status": "PENDING",
+            "requestedGeneration": 1,
+            "publishedGeneration": None,
+        }
+    )
+
+    claimed = await store.claim_pending_job(hotel_id="hotel-gap", generation=1)
+    assert claimed is not None
+    assert claimed.watermark_seq == 15
+    assert claimed.watermarked_new_review_count == 15
+
+    # If generation 1 already exists in hotel_analyses, publish raises instead of overwriting
+    mock_db["hotel_analyses"].insert_one(
+        _sample_analysis("hotel-gap", generation=1, watermark=15, count=15).model_dump(
+            by_alias=True
+        )
+    )
+    with pytest.raises(ClusteringStoreError, match="already exists"):
+        await store.publish_analysis(
+            analysis=_sample_analysis("hotel-gap", generation=1, watermark=15, count=15),
+            watermarked_new_review_count=15,
+        )
