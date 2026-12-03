@@ -186,3 +186,44 @@ async def test_groq_provider_does_not_retry_auth_error_and_raises_on_exhaustion(
     with pytest.raises(LLMProviderError, match="exhausted"):
         await exhausted_provider.complete_json(system_prompt="sys", user_prompt="usr")
     assert sleep_delays == [0.5, 1.0]
+
+
+async def test_groq_provider_parses_retry_delay_from_429_message_body() -> None:
+    sleep_delays: list[float] = []
+    attempts = 0
+
+    class BodyDelayCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise groq.RateLimitError(
+                    "Rate limit reached on OTPM: Limit 1000. Please try again in 12.5s.",
+                    response=_http_response(429),
+                    body=None,
+                )
+            if attempts == 2:
+                raise groq.RateLimitError(
+                    "Rate limit reached. Please try again in 450ms.",
+                    response=_http_response(429),
+                    body=None,
+                )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))]
+            )
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_delays.append(seconds)
+
+    provider = GroqLLMProvider(
+        api_key="gsk_test",
+        max_retries=3,
+        base_backoff_seconds=1.0,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=BodyDelayCompletions())),
+        sleep_fn=fake_sleep,
+    )
+
+    result = await provider.complete_json(system_prompt="sys", user_prompt="usr")
+
+    assert result == '{"ok": true}'
+    assert sleep_delays == [13.5, 2.45]

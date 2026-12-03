@@ -56,7 +56,7 @@ class ServiceSettings(BaseSettings):
     llm_provider: str = "groq"
     groq_api_key: SecretStr | None = None
     groq_model: str = "qwen/qwen3.8-27b"
-    llm_batch_size: int = Field(default=45, ge=1, le=200)
+    llm_batch_size: int = Field(default=20, ge=1, le=200)
     llm_max_retries: int = Field(default=4, ge=0, le=10)
     llm_base_backoff_seconds: float = Field(default=1.0, gt=0.0)
     llm_timeout_seconds: float = Field(default=45.0, gt=0.0)

@@ -16,6 +16,10 @@ _logger = structlog.get_logger(__name__)
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```$", re.DOTALL | re.IGNORECASE)
+_BODY_RETRY_DELAY_RE = re.compile(
+    r"try again in\s+(\d+(?:\.\d+)?)\s*(ms|s)\b",
+    re.IGNORECASE,
+)
 
 
 class LLMProviderError(RuntimeError):
@@ -50,22 +54,28 @@ def extract_json_payload(raw_text: str) -> str:
 def _parse_retry_after(error: groq.APIStatusError) -> float | None:
     response = getattr(error, "response", None)
     headers = getattr(response, "headers", None)
-    if headers is None:
-        return None
-    raw_value = headers.get("retry-after") or headers.get("Retry-After")
-    if raw_value is None:
-        return None
-    try:
-        return max(0.0, float(raw_value))
-    except (TypeError, ValueError):
-        pass
-    try:
-        target = parsedate_to_datetime(str(raw_value))
-        if target.tzinfo is None:
-            target = target.replace(tzinfo=UTC)
-        return max(0.0, (target - datetime.now(UTC)).total_seconds())
-    except (TypeError, ValueError):
-        return None
+    if headers is not None:
+        raw_value = headers.get("retry-after") or headers.get("Retry-After")
+        if raw_value is not None:
+            try:
+                return max(0.0, float(raw_value))
+            except (TypeError, ValueError):
+                pass
+            try:
+                target = parsedate_to_datetime(str(raw_value))
+                if target.tzinfo is None:
+                    target = target.replace(tzinfo=UTC)
+                return max(0.0, (target - datetime.now(UTC)).total_seconds())
+            except (TypeError, ValueError):
+                pass
+
+    body_match = _BODY_RETRY_DELAY_RE.search(str(error))
+    if body_match is not None:
+        amount = float(body_match.group(1))
+        unit = body_match.group(2).lower()
+        return max(0.0, amount / 1000.0 if unit == "ms" else amount)
+
+    return None
 
 
 def _is_retryable_status_error(error: groq.APIStatusError) -> bool:

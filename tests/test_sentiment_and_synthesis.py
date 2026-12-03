@@ -244,3 +244,39 @@ async def test_synthesize_topics_invokes_llm_fallback_on_zero_clusters_with_max_
     assert len(topics) == 1
     assert topics[0].name == "Overall Stay"
     assert topics[0].review_count == 5
+
+
+async def test_classify_snippets_sentiment_deduplicates_identical_texts() -> None:
+    snippets = [
+        _snippet(0, "r-1", "Room was spotless"),
+        _snippet(0, "r-2", "Room was spotless"),
+        _snippet(0, "r-3", "Wifi was slow"),
+        _snippet(1, "r-4", "Room was spotless"),
+    ]
+    provider = FakeLLMProvider(
+        [
+            json.dumps(
+                {
+                    "items": [
+                        {"index": 0, "sentiment": "positive"},
+                        {"index": 1, "sentiment": "negative"},
+                    ]
+                }
+            )
+        ]
+    )
+
+    result = await classify_snippets_sentiment(snippets, provider, batch_size=20)
+
+    assert len(provider.calls) == 1
+    payload = json.loads(provider.calls[0][1])
+    assert payload["snippets"] == [
+        {"index": 0, "text": "Room was spotless"},
+        {"index": 1, "text": "Wifi was slow"},
+    ]
+    assert result == {
+        "r-1#s0": "positive",
+        "r-2#s0": "positive",
+        "r-3#s0": "negative",
+        "r-4#s1": "positive",
+    }

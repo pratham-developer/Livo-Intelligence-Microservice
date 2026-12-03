@@ -48,7 +48,7 @@ class ClusteringWorkerProcessor:
         encoder: EmbeddingEncoder,
         llm_provider: LLMProvider,
         clustering_config: ClusteringConfig | None = None,
-        llm_batch_size: int = 45,
+        llm_batch_size: int = 20,
     ) -> None:
         self._store = store
         self._encoder = encoder

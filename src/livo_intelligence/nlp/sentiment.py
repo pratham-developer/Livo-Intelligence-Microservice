@@ -18,8 +18,9 @@ _SENTIMENT_SYSTEM_PROMPT = (
     "You classify hotel review snippets written in English, Hindi, or Hinglish "
     "(Romanized Hindi + English). For each numbered snippet, return its sentiment "
     'as strictly one of "positive", "neutral", or "negative". '
-    'Respond ONLY with a valid JSON object matching {"items": [{"index": <int>, '
-    '"sentiment": "positive"|"neutral"|"negative"}]}. Cover every input index once.'
+    "Respond ONLY with a compact single-line JSON object (no indentation or extra "
+    'whitespace) matching {"items":[{"index":<int>,"sentiment":"positive"|"neutral"|"negative"}]}. '
+    "Cover every input index once."
 )
 
 
@@ -53,16 +54,21 @@ async def classify_snippets_sentiment(
     snippets: Sequence[Snippet],
     llm_provider: LLMProvider,
     *,
-    batch_size: int = 45,
+    batch_size: int = 20,
 ) -> dict[str, SentimentPolarity]:
     """Classify every Snippet's sentiment in bounded batches using LLMProvider."""
     if not snippets:
         return {}
 
+    text_to_snippet_ids: dict[str, list[str]] = defaultdict(list)
+    for snippet in snippets:
+        text_to_snippet_ids[snippet.text].append(snippet.snippet_id)
+
+    unique_texts = list(text_to_snippet_ids.keys())
     sentiments: dict[str, SentimentPolarity] = {}
-    for start in range(0, len(snippets), batch_size):
-        batch = snippets[start : start + batch_size]
-        numbered = [{"index": idx, "text": snippet.text} for idx, snippet in enumerate(batch)]
+    for start in range(0, len(unique_texts), batch_size):
+        batch = unique_texts[start : start + batch_size]
+        numbered = [{"index": idx, "text": text} for idx, text in enumerate(batch)]
         user_prompt = json.dumps({"snippets": numbered}, ensure_ascii=False)
         raw_output = await llm_provider.complete_json(
             system_prompt=_SENTIMENT_SYSTEM_PROMPT,
@@ -89,8 +95,10 @@ async def classify_snippets_sentiment(
                 f"Sentiment batch expected {len(batch)} items, got {len(by_index)}."
             )
 
-        for idx, snippet in enumerate(batch):
-            sentiments[snippet.snippet_id] = by_index[idx]
+        for idx, text in enumerate(batch):
+            polarity = by_index[idx]
+            for snippet_id in text_to_snippet_ids[text]:
+                sentiments[snippet_id] = polarity
 
     return sentiments
 

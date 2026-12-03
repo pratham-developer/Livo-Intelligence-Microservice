@@ -25,17 +25,18 @@ _CLUSTER_SYNTHESIS_SYSTEM_PROMPT = (
     "guest reviews. Given numbered clusters with representative snippets and sentiment "
     "counts, return a concise English Topic name (2-4 words), a short description, and a "
     "1-2 sentence neutral analytical summary reflecting the sentiment counts. Do NOT "
-    "mention individual review IDs. Respond ONLY with valid JSON matching "
-    '{"topics": [{"clusterId": <int>, "name": "...", "description": "...", "summary": "..."}]}.'
+    "mention individual review IDs. Respond ONLY with compact single-line JSON (no "
+    "indentation or extra whitespace) matching "
+    '{"topics":[{"clusterId":<int>,"name":"...","description":"...","summary":"..."}]}.'
 )
 
 _FALLBACK_DISCOVERY_SYSTEM_PROMPT = (
     "You extract recurring hotel review themes from numbered English and Hinglish "
     "guest review snippets when density clustering found no dense groups. For each theme, "
     "provide a concise English Topic name (2-4 words), short description, 1-2 sentence "
-    "summary, and matching snippetIndices from the provided list. Respond ONLY with valid "
-    'JSON matching {"topics": [{"name": "...", "description": "...", "summary": "...", '
-    '"snippetIndices": [<int>, ...]}]}.'
+    "summary, and matching snippetIndices from the provided list. Respond ONLY with "
+    "compact single-line JSON (no indentation or extra whitespace) matching "
+    '{"topics":[{"name":"...","description":"...","summary":"...","snippetIndices":[<int>,...]}]}.'
 )
 
 
