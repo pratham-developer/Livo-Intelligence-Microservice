@@ -54,7 +54,7 @@ def create_app(
 
     owned_mongo_client: MongoClient[Mapping[str, Any]] | None = None
     if analysis_store is None:
-        owned_mongo_client = MongoClient(resolved_settings.mongodb_uri)
+        owned_mongo_client = MongoClient(resolved_settings.mongodb_uri, tz_aware=True)
         resolved_store: AnalysisReadStore = MongoAnalysisReadStore(
             owned_mongo_client[resolved_settings.mongodb_database]
         )

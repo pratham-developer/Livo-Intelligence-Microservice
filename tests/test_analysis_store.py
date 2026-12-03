@@ -129,3 +129,37 @@ async def test_get_hotel_analysis_raises_store_error_when_published_generation_m
 
     with pytest.raises(AnalysisStoreError, match="missing"):
         await store.get_hotel_analysis("hotel-broken")
+
+
+async def test_get_hotel_analysis_normalizes_naive_datetimes_to_utc() -> None:
+    db = _mock_db()
+    naive_now = datetime(2026, 12, 3, 13, 0)
+    db["hotel_clustering_state"].insert_one(
+        {
+            "_id": "hotel-tz",
+            "latestSeq": 15,
+            "totalReviewCount": 15,
+            "pendingReviewCount": 0,
+            "status": "IDLE",
+            "publishedGeneration": 1,
+            "lastClusteredAt": naive_now,
+        }
+    )
+    db["hotel_analyses"].insert_one(
+        {
+            "_id": "hotel-tz:gen:1",
+            "hotelId": "hotel-tz",
+            "generation": 1,
+            "generatedAt": naive_now,
+            "reviewCount": 15,
+            "topics": [],
+        }
+    )
+
+    snapshot = await MongoAnalysisReadStore(db).get_hotel_analysis("hotel-tz")
+
+    assert snapshot.state is not None
+    assert snapshot.state.last_clustered_at is not None
+    assert snapshot.state.last_clustered_at.tzinfo == UTC
+    assert snapshot.analysis is not None
+    assert snapshot.analysis.generated_at.tzinfo == UTC

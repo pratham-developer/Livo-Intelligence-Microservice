@@ -1,9 +1,18 @@
 """Core domain models and aggregate-only Hotel Analysis schemas."""
 
-from datetime import datetime
-from typing import Literal
+from datetime import UTC, datetime
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+
+
+def _ensure_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+UtcDatetime = Annotated[datetime, AfterValidator(_ensure_utc)]
 
 ClusteringLifecycleStatus = Literal[
     "INSUFFICIENT_DATA",
@@ -73,7 +82,7 @@ class HotelAnalysisDocument(MongoDocumentModel):
     hotel_id: str = Field(alias="hotelId", min_length=1)
     analysis_schema_version: int = Field(default=1, alias="analysisSchemaVersion", ge=1)
     generation: int = Field(ge=1)
-    generated_at: datetime = Field(alias="generatedAt")
+    generated_at: UtcDatetime = Field(alias="generatedAt")
     review_watermark: int | None = Field(default=None, alias="reviewWatermark", ge=1)
     review_count: int = Field(alias="reviewCount", ge=0)
     algorithm_version: str | None = Field(default=None, alias="algorithmVersion")
@@ -94,9 +103,9 @@ class HotelClusteringStateDocument(MongoDocumentModel):
     status: ClusteringLifecycleStatus = "INSUFFICIENT_DATA"
     requested_generation: int | None = Field(default=None, alias="requestedGeneration")
     published_generation: int | None = Field(default=None, alias="publishedGeneration")
-    last_clustered_at: datetime | None = Field(default=None, alias="lastClusteredAt")
+    last_clustered_at: UtcDatetime | None = Field(default=None, alias="lastClusteredAt")
     last_error: str | None = Field(default=None, alias="lastError")
-    failed_at: datetime | None = Field(default=None, alias="failedAt")
+    failed_at: UtcDatetime | None = Field(default=None, alias="failedAt")
 
 
 class HotelAnalysisSnapshot(BaseModel):
