@@ -4,11 +4,13 @@ import logging
 
 import structlog
 
+from livo_intelligence.config import LogLevel
 
-def configure_logging(level: str = "INFO", *, json_logs: bool = True) -> None:
+
+def configure_logging(level: LogLevel = "INFO", *, json_logs: bool = True) -> None:
     """Configure standard logging and structlog processors."""
-    numeric_level = getattr(logging, level.upper(), logging.INFO)
-    logging.basicConfig(level=numeric_level, format="%(message)s")
+    numeric_level = getattr(logging, level)
+    logging.basicConfig(level=numeric_level, format="%(message)s", force=True)
 
     renderer: structlog.types.Processor = (
         structlog.processors.JSONRenderer()
@@ -26,5 +28,5 @@ def configure_logging(level: str = "INFO", *, json_logs: bool = True) -> None:
             renderer,
         ],
         wrapper_class=structlog.make_filtering_bound_logger(numeric_level),
-        cache_logger_on_first_use=True,
+        cache_logger_on_first_use=False,
     )

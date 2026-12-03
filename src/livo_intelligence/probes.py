@@ -13,7 +13,7 @@ _logger = structlog.get_logger(__name__)
 
 
 def make_mongodb_probe(uri: str, timeout_seconds: float) -> ReadinessCheck:
-    """Create an async readiness probe that pings MongoDB."""
+    """Create an async readiness probe that pings MongoDB within timeout_seconds."""
     timeout_ms = max(100, int(timeout_seconds * 1000))
 
     async def _check() -> bool:
@@ -22,6 +22,7 @@ def make_mongodb_probe(uri: str, timeout_seconds: float) -> ReadinessCheck:
                 uri,
                 serverSelectionTimeoutMS=timeout_ms,
                 connectTimeoutMS=timeout_ms,
+                socketTimeoutMS=timeout_ms,
             )
             try:
                 client.admin.command("ping")
@@ -30,7 +31,7 @@ def make_mongodb_probe(uri: str, timeout_seconds: float) -> ReadinessCheck:
                 client.close()
 
         try:
-            return await asyncio.to_thread(_ping)
+            return await asyncio.wait_for(asyncio.to_thread(_ping), timeout=timeout_seconds)
         except Exception:
             _logger.warning("readiness.mongodb_failed", exc_info=True)
             return False
@@ -39,19 +40,22 @@ def make_mongodb_probe(uri: str, timeout_seconds: float) -> ReadinessCheck:
 
 
 def make_rabbitmq_probe(url: str, timeout_seconds: float) -> ReadinessCheck:
-    """Create an async readiness probe that connects to RabbitMQ."""
+    """Create an async readiness probe that connects to RabbitMQ within timeout_seconds."""
 
     async def _check() -> bool:
+        connection: aio_pika.abc.AbstractConnection | None = None
         try:
             connection = await asyncio.wait_for(
                 aio_pika.connect(url, timeout=timeout_seconds),
                 timeout=timeout_seconds,
             )
-            await connection.close()
             return True
         except Exception:
             _logger.warning("readiness.rabbitmq_failed", exc_info=True)
             return False
+        finally:
+            if connection is not None:
+                await connection.close()
 
     return _check
 

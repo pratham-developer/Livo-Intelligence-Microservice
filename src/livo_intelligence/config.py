@@ -1,13 +1,23 @@
 """Service configuration backed by Pydantic v2 settings."""
 
 from typing import Literal
+from urllib.parse import urlparse
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
 class ConfigurationError(ValueError):
     """Raised when required runtime configuration is missing or invalid."""
+
+
+def _require_non_blank(value: str, field_name: str) -> str:
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{field_name} must not be blank.")
+    return stripped
 
 
 class ServiceSettings(BaseSettings):
@@ -19,7 +29,7 @@ class ServiceSettings(BaseSettings):
         extra="ignore",
     )
 
-    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    log_level: LogLevel = "INFO"
     log_json: bool = True
 
     api_host: str = "0.0.0.0"
@@ -27,32 +37,31 @@ class ServiceSettings(BaseSettings):
     internal_api_key: SecretStr | None = None
     readiness_timeout_seconds: float = Field(default=2.0, gt=0.0)
 
-    mongodb_uri: str = Field(default="mongodb://localhost:27017", min_length=1)
-    mongodb_database: str = Field(default="livo_intelligence", min_length=1)
+    mongodb_uri: str = "mongodb://localhost:27017"
+    rabbitmq_url: str = "amqp://guest:guest@localhost:5672/"
 
-    rabbitmq_url: str = Field(
-        default="amqp://guest:guest@localhost:5672/",
-        min_length=1,
-    )
-    rabbitmq_review_exchange: str = Field(default="msg.exchange", min_length=1)
-    rabbitmq_review_routing_key: str = Field(default="review.create.key", min_length=1)
-    rabbitmq_review_queue: str = Field(default="review.create.msg.queue", min_length=1)
+    @field_validator("api_host")
+    @classmethod
+    def _validate_api_host(cls, value: str) -> str:
+        return _require_non_blank(value, "api_host")
 
-    rabbitmq_recluster_exchange: str = Field(default="intelligence.exchange", min_length=1)
-    rabbitmq_recluster_routing_key: str = Field(default="hotel.recluster.key", min_length=1)
-    rabbitmq_recluster_queue: str = Field(default="hotel.recluster.msg.queue", min_length=1)
-    rabbitmq_recluster_dlq_exchange: str = Field(
-        default="intelligence.dlq.exchange",
-        min_length=1,
-    )
-    rabbitmq_recluster_dlq_routing_key: str = Field(
-        default="hotel.recluster.dlq.key",
-        min_length=1,
-    )
-    rabbitmq_recluster_dlq_queue: str = Field(
-        default="hotel.recluster.dlq.queue",
-        min_length=1,
-    )
+    @field_validator("mongodb_uri")
+    @classmethod
+    def _validate_mongodb_uri(cls, value: str) -> str:
+        cleaned = _require_non_blank(value, "mongodb_uri")
+        scheme = urlparse(cleaned).scheme.lower()
+        if scheme not in {"mongodb", "mongodb+srv"}:
+            raise ValueError("mongodb_uri must use mongodb:// or mongodb+srv:// scheme.")
+        return cleaned
+
+    @field_validator("rabbitmq_url")
+    @classmethod
+    def _validate_rabbitmq_url(cls, value: str) -> str:
+        cleaned = _require_non_blank(value, "rabbitmq_url")
+        scheme = urlparse(cleaned).scheme.lower()
+        if scheme not in {"amqp", "amqps"}:
+            raise ValueError("rabbitmq_url must use amqp:// or amqps:// scheme.")
+        return cleaned
 
     def require_internal_api_key(self) -> SecretStr:
         """Return a non-blank internal API key or fail closed."""

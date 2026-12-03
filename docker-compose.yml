@@ -1,67 +1,38 @@
+x-service-base: &service-base
+  build: .
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    MONGODB_URI: ${DOCKER_MONGODB_URI:-mongodb://host.docker.internal:27017}
+    RABBITMQ_URL: ${DOCKER_RABBITMQ_URL:-amqp://guest:guest@host.docker.internal:5672/}
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  restart: unless-stopped
+
 services:
   api:
-    build: .
+    <<: *service-base
     command: ["livo-intelligence", "api"]
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      MONGODB_URI: ${DOCKER_MONGODB_URI:-mongodb://host.docker.internal:27017}
-      RABBITMQ_URL: ${DOCKER_RABBITMQ_URL:-amqp://guest:guest@host.docker.internal:5672/}
     ports:
-      - "${API_PORT:-8000}:8000"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - "${API_PORT:-8000}:${API_PORT:-8000}"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"API_PORT\", \"8000\")}/health', timeout=2)",
+        ]
       interval: 15s
       timeout: 5s
       retries: 3
       start_period: 10s
-    restart: unless-stopped
 
   ingestion-consumer:
-    build: .
+    <<: *service-base
     command: ["livo-intelligence", "ingestion-consumer"]
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      MONGODB_URI: ${DOCKER_MONGODB_URI:-mongodb://host.docker.internal:27017}
-      RABBITMQ_URL: ${DOCKER_RABBITMQ_URL:-amqp://guest:guest@host.docker.internal:5672/}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    restart: unless-stopped
 
   clustering-worker:
-    build: .
+    <<: *service-base
     command: ["livo-intelligence", "clustering-worker"]
-    env_file:
-      - path: .env
-        required: false
-    environment:
-      MONGODB_URI: ${DOCKER_MONGODB_URI:-mongodb://host.docker.internal:27017}
-      RABBITMQ_URL: ${DOCKER_RABBITMQ_URL:-amqp://guest:guest@host.docker.internal:5672/}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    restart: unless-stopped
-
-  mongodb:
-    image: mongo:7
-    profiles: ["infra"]
-    ports:
-      - "27017:27017"
-    volumes:
-      - mongo_data:/data/db
-    restart: unless-stopped
-
-  rabbitmq:
-    image: rabbitmq:3.13-management
-    profiles: ["infra"]
-    ports:
-      - "5672:5672"
-      - "15672:15672"
-    restart: unless-stopped
-
-volumes:
-  mongo_data:

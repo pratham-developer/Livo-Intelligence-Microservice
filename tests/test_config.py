@@ -12,14 +12,7 @@ def test_service_settings_uses_expected_local_defaults(monkeypatch: pytest.Monke
     settings = ServiceSettings(_env_file=None)
 
     assert settings.mongodb_uri == "mongodb://localhost:27017"
-    assert settings.mongodb_database == "livo_intelligence"
     assert settings.rabbitmq_url == "amqp://guest:guest@localhost:5672/"
-    assert settings.rabbitmq_review_exchange == "msg.exchange"
-    assert settings.rabbitmq_review_routing_key == "review.create.key"
-    assert settings.rabbitmq_review_queue == "review.create.msg.queue"
-    assert settings.rabbitmq_recluster_exchange == "intelligence.exchange"
-    assert settings.rabbitmq_recluster_routing_key == "hotel.recluster.key"
-    assert settings.rabbitmq_recluster_queue == "hotel.recluster.msg.queue"
     assert settings.internal_api_key is None
 
 
@@ -42,9 +35,18 @@ def test_require_internal_api_key_returns_stripped_secret() -> None:
     assert secret.get_secret_value() == "super-secret-key"
 
 
-def test_service_settings_rejects_invalid_timeout_and_log_level() -> None:
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"readiness_timeout_seconds": 0},
+        {"log_level": "TRACE"},
+        {"api_host": "   "},
+        {"mongodb_uri": "   "},
+        {"mongodb_uri": "http://localhost:27017"},
+        {"rabbitmq_url": "   "},
+        {"rabbitmq_url": "http://localhost:5672"},
+    ],
+)
+def test_service_settings_rejects_invalid_boundary_values(payload: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
-        ServiceSettings(_env_file=None, readiness_timeout_seconds=0)
-
-    with pytest.raises(ValidationError):
-        ServiceSettings.model_validate({"log_level": "TRACE"})
+        ServiceSettings.model_validate(payload)
