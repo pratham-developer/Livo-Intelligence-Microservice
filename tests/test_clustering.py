@@ -185,3 +185,35 @@ def test_cluster_snippets_with_zero_snippets_does_not_request_llm_fallback() -> 
     assert result.clusters == []
     assert result.requires_llm_fallback is False
     assert result.algorithm_version == "hdbscan-v1"
+
+
+def test_cluster_snippets_suppresses_tiny_microclusters_on_large_corpus() -> None:
+    rng = np.random.default_rng(11)
+    snippets: list[Snippet] = []
+    vectors: dict[str, list[float]] = {}
+
+    for topic_idx, topic_name, count in ((0, "clean", 47), (6, "food", 47), (12, "micro", 6)):
+        base = np.asarray(_domain_topic_vector(24, topic_idx), dtype=np.float32)
+        for i in range(count):
+            text = f"{topic_name} item {i}"
+            snippets.append(
+                Snippet(
+                    snippet_id=f"{topic_name}-{i}#s0",
+                    review_id=f"{topic_name}-{i}",
+                    hotel_id="h1",
+                    text=text,
+                    rating=4,
+                )
+            )
+            vectors[text] = (base + rng.normal(0.0, 0.015, size=24)).tolist()
+
+    result = cluster_snippets(
+        snippets,
+        DeterministicFakeEncoder(vectors),
+        review_count=100,
+        config=ClusteringConfig(min_reviews_for_analysis=15),
+    )
+
+    assert result.requires_llm_fallback is False
+    assert result.algorithm_version == "hdbscan-v1"
+    assert len(result.clusters) == 2

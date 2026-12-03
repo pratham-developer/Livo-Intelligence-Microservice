@@ -86,7 +86,7 @@ def _reduce_for_clustering(
 
 
 def _compute_min_cluster_size(n_snippets: int) -> int:
-    scaled = max(4, min(15, int(0.05 * n_snippets)))
+    scaled = max(4, min(20, int(0.08 * n_snippets)))
     upper_bound = max(2, n_snippets // 3)
     return min(scaled, upper_bound)
 
