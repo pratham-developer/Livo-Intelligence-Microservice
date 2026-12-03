@@ -38,12 +38,15 @@ class ServiceSettings(BaseSettings):
     readiness_timeout_seconds: float = Field(default=2.0, gt=0.0)
 
     mongodb_uri: str = "mongodb://localhost:27017"
+    mongodb_database: str = "livo_intelligence"
     rabbitmq_url: str = "amqp://guest:guest@localhost:5672/"
+    min_reviews_for_analysis: int = Field(default=15, ge=1)
 
-    @field_validator("api_host")
+    @field_validator("api_host", "mongodb_database")
     @classmethod
-    def _validate_api_host(cls, value: str) -> str:
-        return _require_non_blank(value, "api_host")
+    def _validate_non_blank_strings(cls, value: str, info: object) -> str:
+        field_name = getattr(info, "field_name", "value")
+        return _require_non_blank(value, str(field_name))
 
     @field_validator("mongodb_uri")
     @classmethod

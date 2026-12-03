@@ -1,0 +1,265 @@
+from datetime import UTC, datetime
+from typing import Any
+
+import mongomock
+from fastapi.testclient import TestClient
+
+from livo_intelligence.api.app import create_app
+from livo_intelligence.config import ServiceSettings
+from livo_intelligence.db.analysis_store import MongoAnalysisReadStore
+
+API_KEY = "spring-boot-shared-secret"
+AUTH_HEADERS = {"X-Internal-API-Key": API_KEY}
+
+
+def _make_client() -> tuple[TestClient, Any]:
+    mongo_client: Any = mongomock.MongoClient()
+    db = mongo_client["livo_intelligence"]
+    settings = ServiceSettings(_env_file=None, internal_api_key=API_KEY)
+    app = create_app(
+        settings=settings,
+        readiness_checks={},
+        analysis_store=MongoAnalysisReadStore(db),
+    )
+    return TestClient(app), db
+
+
+def test_analysis_endpoints_reject_missing_or_invalid_api_key() -> None:
+    client, _ = _make_client()
+
+    with client:
+        for path in (
+            "/api/v1/hotels/hotel-7/analysis",
+            "/api/v1/hotels/hotel-7/analysis/status",
+        ):
+            missing = client.get(path)
+            wrong = client.get(path, headers={"X-Internal-API-Key": "wrong-key"})
+            assert missing.status_code == 401
+            assert wrong.status_code == 401
+
+
+def test_unknown_hotel_returns_200_insufficient_data() -> None:
+    client, _ = _make_client()
+
+    with client:
+        analysis_resp = client.get("/api/v1/hotels/hotel-new/analysis", headers=AUTH_HEADERS)
+        status_resp = client.get(
+            "/api/v1/hotels/hotel-new/analysis/status", headers=AUTH_HEADERS
+        )
+
+    assert analysis_resp.status_code == 200
+    assert analysis_resp.json() == {
+        "hotelId": "hotel-new",
+        "status": "INSUFFICIENT_DATA",
+        "refreshStatus": "INSUFFICIENT_DATA",
+        "minReviewsRequired": 15,
+        "currentReviewCount": 0,
+        "analyzedReviewCount": None,
+        "generation": None,
+        "generatedAt": None,
+        "topics": [],
+    }
+    assert status_resp.status_code == 200
+    assert status_resp.json() == {
+        "hotelId": "hotel-new",
+        "status": "INSUFFICIENT_DATA",
+        "refreshStatus": "INSUFFICIENT_DATA",
+        "minReviewsRequired": 15,
+        "currentReviewCount": 0,
+        "analyzedReviewCount": None,
+        "pendingReviewCount": 0,
+        "publishedGeneration": None,
+        "requestedGeneration": None,
+        "lastClusteredAt": None,
+        "lastError": None,
+    }
+
+
+def test_hotel_below_threshold_returns_200_insufficient_data_with_count() -> None:
+    client, db = _make_client()
+    db["hotel_clustering_state"].insert_one(
+        {
+            "_id": "hotel-small",
+            "latestSeq": 9,
+            "totalReviewCount": 9,
+            "pendingReviewCount": 9,
+            "status": "INSUFFICIENT_DATA",
+        }
+    )
+
+    with client:
+        response = client.get("/api/v1/hotels/hotel-small/analysis", headers=AUTH_HEADERS)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "INSUFFICIENT_DATA"
+    assert body["minReviewsRequired"] == 15
+    assert body["currentReviewCount"] == 9
+    assert body["topics"] == []
+
+
+def test_published_analysis_returns_aggregate_topics_only() -> None:
+    client, db = _make_client()
+    generated_at = datetime(2026, 12, 3, 8, 30, tzinfo=UTC)
+
+    db["hotel_clustering_state"].insert_one(
+        {
+            "_id": "hotel-7",
+            "latestSeq": 24,
+            "lastClusteredSeq": 24,
+            "totalReviewCount": 24,
+            "analyzedReviewCount": 24,
+            "pendingReviewCount": 0,
+            "status": "IDLE",
+            "requestedGeneration": 1,
+            "publishedGeneration": 1,
+            "lastClusteredAt": generated_at,
+        }
+    )
+    db["hotel_analyses"].insert_one(
+        {
+            "_id": "hotel-7:gen:1",
+            "hotelId": "hotel-7",
+            "analysisSchemaVersion": 1,
+            "generation": 1,
+            "generatedAt": generated_at,
+            "reviewWatermark": 24,
+            "reviewCount": 24,
+            "algorithmVersion": "hdbscan-v1",
+            "embeddingModel": "AkshitaS/bhasha-embed-v0",
+            "llmModel": "qwen/qwen3.8-27b",
+            "topics": [
+                {
+                    "topicId": "gen1-topic-1",
+                    "name": "Wi-Fi & Connectivity",
+                    "description": "Internet speed and router reliability",
+                    "summary": "Several guests reported weak Wi-Fi on upper floors.",
+                    "reviewCount": 11,
+                    "sentiment": {"positive": 3, "neutral": 2, "negative": 6},
+                    "sentimentLabel": "Mostly negative",
+                    "positiveSentimentPercentage": 27.3,
+                }
+            ],
+        }
+    )
+
+    with client:
+        response = client.get("/api/v1/hotels/hotel-7/analysis", headers=AUTH_HEADERS)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "READY"
+    assert body["refreshStatus"] == "IDLE"
+    assert body["generation"] == 1
+    assert body["currentReviewCount"] == 24
+    assert body["analyzedReviewCount"] == 24
+    assert len(body["topics"]) == 1
+    topic = body["topics"][0]
+    assert topic == {
+        "topicId": "gen1-topic-1",
+        "name": "Wi-Fi & Connectivity",
+        "description": "Internet speed and router reliability",
+        "summary": "Several guests reported weak Wi-Fi on upper floors.",
+        "reviewCount": 11,
+        "sentiment": {"positive": 3, "neutral": 2, "negative": 6},
+        "sentimentLabel": "Mostly negative",
+        "positiveSentimentPercentage": 27.3,
+    }
+
+
+def test_serves_previous_published_generation_while_refresh_processing_or_failed() -> None:
+    client, db = _make_client()
+    generated_at = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    failed_at = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+
+    db["hotel_analyses"].insert_one(
+        {
+            "_id": "hotel-9:gen:2",
+            "hotelId": "hotel-9",
+            "analysisSchemaVersion": 1,
+            "generation": 2,
+            "generatedAt": generated_at,
+            "reviewWatermark": 40,
+            "reviewCount": 40,
+            "algorithmVersion": "hdbscan-v1",
+            "embeddingModel": "AkshitaS/bhasha-embed-v0",
+            "llmModel": "qwen/qwen3.8-27b",
+            "topics": [
+                {
+                    "topicId": "gen2-topic-1",
+                    "name": "Cleanliness",
+                    "description": "Room hygiene",
+                    "summary": "Rooms are spotless.",
+                    "reviewCount": 22,
+                    "sentiment": {"positive": 20, "neutral": 1, "negative": 1},
+                    "sentimentLabel": "Mostly positive",
+                    "positiveSentimentPercentage": 90.9,
+                }
+            ],
+        }
+    )
+    db["hotel_clustering_state"].insert_one(
+        {
+            "_id": "hotel-9",
+            "latestSeq": 52,
+            "lastClusteredSeq": 40,
+            "totalReviewCount": 52,
+            "analyzedReviewCount": 40,
+            "pendingReviewCount": 12,
+            "status": "PROCESSING",
+            "requestedGeneration": 3,
+            "publishedGeneration": 2,
+            "lastClusteredAt": generated_at,
+        }
+    )
+
+    with client:
+        processing_resp = client.get("/api/v1/hotels/hotel-9/analysis", headers=AUTH_HEADERS)
+        assert processing_resp.status_code == 200
+        processing_body = processing_resp.json()
+        assert processing_body["status"] == "READY"
+        assert processing_body["refreshStatus"] == "PROCESSING"
+        assert processing_body["generation"] == 2
+        assert processing_body["topics"][0]["name"] == "Cleanliness"
+
+        db["hotel_clustering_state"].update_one(
+            {"_id": "hotel-9"},
+            {
+                "$set": {
+                    "status": "FAILED",
+                    "lastError": "Groq rate limit exceeded",
+                    "failedAt": failed_at,
+                }
+            },
+        )
+
+        failed_analysis_resp = client.get(
+            "/api/v1/hotels/hotel-9/analysis", headers=AUTH_HEADERS
+        )
+        failed_status_resp = client.get(
+            "/api/v1/hotels/hotel-9/analysis/status", headers=AUTH_HEADERS
+        )
+
+    assert failed_analysis_resp.status_code == 200
+    assert failed_analysis_resp.json()["status"] == "READY"
+    assert failed_analysis_resp.json()["refreshStatus"] == "FAILED"
+    assert failed_analysis_resp.json()["generation"] == 2
+
+    assert failed_status_resp.status_code == 200
+    status_body = failed_status_resp.json()
+    assert status_body["status"] == "READY"
+    assert status_body["refreshStatus"] == "FAILED"
+    assert status_body["publishedGeneration"] == 2
+    assert status_body["requestedGeneration"] == 3
+    assert status_body["pendingReviewCount"] == 12
+    assert status_body["lastError"] == "Groq rate limit exceeded"
+
+
+def test_lifespan_ensures_mongodb_indexes_on_startup() -> None:
+    client, db = _make_client()
+
+    with client:
+        pass
+
+    assert "idx_hotel_generation_unique" in db["hotel_analyses"].index_information()
+    assert "idx_state_status_last_clustered" in db["hotel_clustering_state"].index_information()

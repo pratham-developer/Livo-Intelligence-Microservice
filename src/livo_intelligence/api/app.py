@@ -1,15 +1,19 @@
-"""FastAPI application factory and operational probe endpoints."""
+"""FastAPI application factory, lifecycle management, and routes."""
 
 import asyncio
-from collections.abc import Mapping
-from typing import Literal
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from typing import Any, Literal
 
 import structlog
 from fastapi import FastAPI, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from pymongo import MongoClient
 
+from livo_intelligence.api.routes import build_insights_router
 from livo_intelligence.config import ServiceSettings
+from livo_intelligence.db.analysis_store import AnalysisReadStore, MongoAnalysisReadStore
 from livo_intelligence.probes import ReadinessCheck, default_readiness_checks
 
 _logger = structlog.get_logger(__name__)
@@ -42,10 +46,20 @@ async def _run_probe(name: str, probe: ReadinessCheck) -> tuple[str, CheckStatus
 def create_app(
     settings: ServiceSettings | None = None,
     readiness_checks: Mapping[str, ReadinessCheck] | None = None,
+    analysis_store: AnalysisReadStore | None = None,
 ) -> FastAPI:
     """Create a configured FastAPI application, failing closed on missing API key."""
     resolved_settings = settings or ServiceSettings()
-    resolved_settings.require_internal_api_key()
+    api_key = resolved_settings.require_internal_api_key().get_secret_value()
+
+    owned_mongo_client: MongoClient[Mapping[str, Any]] | None = None
+    if analysis_store is None:
+        owned_mongo_client = MongoClient(resolved_settings.mongodb_uri)
+        resolved_store: AnalysisReadStore = MongoAnalysisReadStore(
+            owned_mongo_client[resolved_settings.mongodb_database]
+        )
+    else:
+        resolved_store = analysis_store
 
     checks: Mapping[str, ReadinessCheck] = (
         readiness_checks
@@ -57,7 +71,20 @@ def create_app(
         )
     )
 
-    app = FastAPI(title="Livo Intelligence Service", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await resolved_store.ensure_indexes()
+        try:
+            yield
+        finally:
+            if owned_mongo_client is not None:
+                owned_mongo_client.close()
+
+    app = FastAPI(
+        title="Livo Intelligence Service",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
 
     @app.get("/health", response_model=HealthResponse, tags=["operations"])
     async def health() -> HealthResponse:
@@ -84,5 +111,13 @@ def create_app(
             status.HTTP_200_OK if all_ok else status.HTTP_503_SERVICE_UNAVAILABLE
         )
         return JSONResponse(status_code=http_status, content=body.model_dump())
+
+    app.include_router(
+        build_insights_router(
+            analysis_store=resolved_store,
+            expected_api_key=api_key,
+            min_reviews_required=resolved_settings.min_reviews_for_analysis,
+        )
+    )
 
     return app
