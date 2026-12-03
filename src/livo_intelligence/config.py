@@ -60,6 +60,9 @@ class ServiceSettings(BaseSettings):
     llm_max_retries: int = Field(default=4, ge=0, le=10)
     llm_base_backoff_seconds: float = Field(default=1.0, gt=0.0)
     llm_timeout_seconds: float = Field(default=45.0, gt=0.0)
+    periodic_refresh_days: int = Field(default=15, ge=1)
+    periodic_sweep_interval_seconds: int = Field(default=3600, ge=1)
+    analysis_retention_generations: int = Field(default=3, ge=1)
 
     @field_validator(
         "api_host",

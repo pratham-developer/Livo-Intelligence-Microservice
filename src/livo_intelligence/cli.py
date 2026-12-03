@@ -2,31 +2,15 @@
 
 import argparse
 import asyncio
-import contextlib
-import signal
 import sys
 
-import structlog
 import uvicorn
 
 from livo_intelligence.api.app import create_app
 from livo_intelligence.config import ServiceSettings
 from livo_intelligence.logging import configure_logging
+from livo_intelligence.workers.clustering_worker import run_clustering_worker
 from livo_intelligence.workers.ingestion_consumer import run_ingestion_consumer
-
-
-async def _wait_for_shutdown(process_name: str) -> None:
-    logger = structlog.get_logger(__name__)
-    stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        with contextlib.suppress(NotImplementedError):
-            loop.add_signal_handler(sig, stop_event.set)
-
-    logger.info("worker.standby_started", process=process_name)
-    await stop_event.wait()
-    logger.info("worker.shutdown_completed", process=process_name)
 
 
 def run_process(
@@ -53,7 +37,7 @@ def run_process(
         asyncio.run(run_ingestion_consumer(settings))
         return 0
 
-    asyncio.run(_wait_for_shutdown(process_name))
+    asyncio.run(run_clustering_worker(settings))
     return 0
 
 

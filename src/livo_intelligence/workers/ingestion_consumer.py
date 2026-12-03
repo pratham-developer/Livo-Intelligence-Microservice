@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import signal
 from collections.abc import Mapping
-from typing import Any, Literal, Protocol
+from typing import Any
 
 import aio_pika
 import structlog
@@ -19,6 +19,11 @@ from livo_intelligence.db.ingestion_store import (
     ReviewIngestionStore,
 )
 from livo_intelligence.domain import ReviewCreatedEvent
+from livo_intelligence.messaging.consumer import (
+    DeliveryAction,
+    IncomingMessageLike,
+    dispatch_incoming_message,
+)
 from livo_intelligence.messaging.publisher import (
     RabbitMQReclusterPublisher,
     ReclusterPublisher,
@@ -30,29 +35,6 @@ from livo_intelligence.messaging.topology import (
 )
 
 _logger = structlog.get_logger(__name__)
-
-DeliveryAction = Literal["ack", "reject_dlq", "requeue"]
-
-
-class IncomingMessageLike(Protocol):
-    """Minimal AMQP message interface required by handle_incoming_message."""
-
-    @property
-    def body(self) -> bytes:
-        """Raw message payload bytes."""
-        ...
-
-    async def ack(self, multiple: bool = False) -> None:
-        """Acknowledge successful processing."""
-        ...
-
-    async def reject(self, requeue: bool = False) -> None:
-        """Reject message, routing to DLQ when requeue is False."""
-        ...
-
-    async def nack(self, multiple: bool = False, requeue: bool = True) -> None:
-        """Negatively acknowledge message for retry."""
-        ...
 
 
 class ReviewIngestionProcessor:
@@ -121,13 +103,7 @@ async def handle_incoming_message(
     processor: ReviewIngestionProcessor,
 ) -> None:
     """Process one AMQP delivery and apply the resulting ack/reject/nack."""
-    action = await processor.process_raw_message(message.body)
-    if action == "ack":
-        await message.ack()
-    elif action == "reject_dlq":
-        await message.reject(requeue=False)
-    else:
-        await message.nack(requeue=True)
+    await dispatch_incoming_message(message, processor)
 
 
 async def run_ingestion_consumer(settings: ServiceSettings) -> None:
