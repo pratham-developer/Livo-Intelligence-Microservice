@@ -1,7 +1,7 @@
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 
-import mongomock
 import pytest
 
 from livo_intelligence.db.ingestion_store import (
@@ -10,11 +10,6 @@ from livo_intelligence.db.ingestion_store import (
     compute_recluster_threshold,
 )
 from livo_intelligence.domain import ReviewCreatedEvent
-
-
-def _mock_db() -> Any:
-    client: Any = mongomock.MongoClient()
-    return client["livo_intelligence"]
 
 
 def _make_event(
@@ -47,23 +42,23 @@ def test_compute_recluster_threshold_bounds() -> None:
     assert compute_recluster_threshold(analyzed_review_count=500, min_reviews_for_analysis=15) == 50
 
 
-async def test_ensure_indexes_is_idempotent() -> None:
-    db = _mock_db()
-    store = MongoReviewIngestionStore(db, min_reviews_for_analysis=15)
+async def test_ensure_indexes_is_idempotent(mock_db: Any) -> None:
+    store = MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15)
 
     await store.ensure_indexes()
     await store.ensure_indexes()
 
-    review_indexes = db["hotel_reviews"].index_information()
+    review_indexes = mock_db["hotel_reviews"].index_information()
     assert any(
         idx["key"] == [("hotelId", 1), ("seq", 1)]
         for idx in review_indexes.values()
     )
 
 
-async def test_ingest_review_assigns_per_hotel_monotonic_seq_and_is_idempotent() -> None:
-    db = _mock_db()
-    store = MongoReviewIngestionStore(db, min_reviews_for_analysis=15)
+async def test_ingest_review_assigns_per_hotel_monotonic_seq_and_is_idempotent(
+    mock_db: Any,
+) -> None:
+    store = MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15)
 
     r1 = await store.ingest_review(_make_event(review_id="rev-1", hotel_id="hotel-a"))
     r2 = await store.ingest_review(_make_event(review_id="rev-2", hotel_id="hotel-a"))
@@ -77,16 +72,28 @@ async def test_ingest_review_assigns_per_hotel_monotonic_seq_and_is_idempotent()
     assert dup.duplicate is True
     assert dup.recluster_request is None
 
-    state_a = db["hotel_clustering_state"].find_one({"_id": "hotel-a"})
+    state_a = mock_db["hotel_clustering_state"].find_one({"_id": "hotel-a"})
     assert state_a["latestSeq"] == 2
     assert state_a["totalReviewCount"] == 2
     assert state_a["pendingReviewCount"] == 2
     assert state_a["status"] == "INSUFFICIENT_DATA"
 
 
-async def test_ingest_review_rejects_conflicting_hotel_id() -> None:
-    db = _mock_db()
-    store = MongoReviewIngestionStore(db, min_reviews_for_analysis=15)
+async def test_concurrent_duplicate_deliveries_do_not_double_increment(mock_db: Any) -> None:
+    store = MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15)
+    event = _make_event(review_id="rev-race", hotel_id="hotel-race")
+
+    outcomes = await asyncio.gather(store.ingest_review(event), store.ingest_review(event))
+
+    assert sorted(o.duplicate for o in outcomes) == [False, True]
+    state = mock_db["hotel_clustering_state"].find_one({"_id": "hotel-race"})
+    assert state["latestSeq"] == 1
+    assert state["totalReviewCount"] == 1
+    assert state["pendingReviewCount"] == 1
+
+
+async def test_ingest_review_rejects_conflicting_hotel_id(mock_db: Any) -> None:
+    store = MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15)
 
     await store.ingest_review(_make_event(review_id="rev-1", hotel_id="hotel-a"))
 
@@ -94,35 +101,64 @@ async def test_ingest_review_rejects_conflicting_hotel_id() -> None:
         await store.ingest_review(_make_event(review_id="rev-1", hotel_id="hotel-b"))
 
 
-async def test_ingest_review_recovers_incomplete_crash_state() -> None:
-    db = _mock_db()
-    store = MongoReviewIngestionStore(db, min_reviews_for_analysis=15)
-    db["hotel_reviews"].insert_one(
+async def test_ingest_review_recovers_crash_before_and_after_state_increment(
+    mock_db: Any,
+) -> None:
+    store = MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15)
+    now = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
+
+    # Case 1: Crash before state $inc
+    mock_db["hotel_reviews"].insert_one(
         {
-            "_id": "rev-crashed",
+            "_id": "rev-before-inc",
             "hotelId": "hotel-a",
-            "bookingId": "booking-crashed",
+            "bookingId": "booking-1",
             "rating": 5,
             "content": "Great stay",
-            "createdAt": datetime(2026, 12, 3, 10, 0, tzinfo=UTC),
-            "ingestedAt": datetime(2026, 12, 3, 10, 0, tzinfo=UTC),
+            "createdAt": now,
+            "ingestedAt": now,
             "seq": None,
             "stateApplied": False,
         }
     )
+    out1 = await store.ingest_review(_make_event(review_id="rev-before-inc", hotel_id="hotel-a"))
+    assert out1.seq == 1
 
-    outcome = await store.ingest_review(_make_event(review_id="rev-crashed", hotel_id="hotel-a"))
+    # Case 2: Crash after state $inc (lastSeqReviewId already matches), before hotel_reviews $set
+    mock_db["hotel_reviews"].insert_one(
+        {
+            "_id": "rev-after-inc",
+            "hotelId": "hotel-a",
+            "bookingId": "booking-2",
+            "rating": 4,
+            "content": "Nice view",
+            "createdAt": now,
+            "ingestedAt": now,
+            "seq": None,
+            "stateApplied": False,
+        }
+    )
+    mock_db["hotel_clustering_state"].update_one(
+        {"_id": "hotel-a"},
+        {
+            "$inc": {"latestSeq": 1, "totalReviewCount": 1, "pendingReviewCount": 1},
+            "$set": {"lastSeqReviewId": "rev-after-inc"},
+        },
+    )
 
-    assert outcome.duplicate is False
-    assert outcome.seq == 1
-    stored = db["hotel_reviews"].find_one({"_id": "rev-crashed"})
-    assert stored["seq"] == 1
-    assert stored["stateApplied"] is True
+    out2 = await store.ingest_review(_make_event(review_id="rev-after-inc", hotel_id="hotel-a"))
+    assert out2.seq == 2
+    state = mock_db["hotel_clustering_state"].find_one({"_id": "hotel-a"})
+    assert state["latestSeq"] == 2
+    assert state["totalReviewCount"] == 2
+    assert state["pendingReviewCount"] == 2
+    saved = mock_db["hotel_reviews"].find_one({"_id": "rev-after-inc"})
+    assert saved["seq"] == 2
+    assert saved["stateApplied"] is True
 
 
-async def test_burst_coalesces_to_single_recluster_request_at_threshold() -> None:
-    db = _mock_db()
-    store = MongoReviewIngestionStore(db, min_reviews_for_analysis=15)
+async def test_burst_coalesces_to_single_recluster_request_at_threshold(mock_db: Any) -> None:
+    store = MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15)
 
     requests = []
     for idx in range(1, 26):
@@ -135,17 +171,18 @@ async def test_burst_coalesces_to_single_recluster_request_at_threshold() -> Non
     assert requests[0].generation == 1
     assert requests[0].watermark_seq == 15
 
-    state = db["hotel_clustering_state"].find_one({"_id": "hotel-7"})
+    state = mock_db["hotel_clustering_state"].find_one({"_id": "hotel-7"})
     assert state["status"] == "PENDING"
     assert state["requestedGeneration"] == 1
     assert state["totalReviewCount"] == 25
     assert state["pendingReviewCount"] == 25
 
 
-async def test_subsequent_recluster_uses_dynamic_threshold_and_recovers_from_failed() -> None:
-    db = _mock_db()
-    store = MongoReviewIngestionStore(db, min_reviews_for_analysis=15)
-    db["hotel_clustering_state"].insert_one(
+async def test_subsequent_recluster_uses_dynamic_threshold_and_recovers_from_failed(
+    mock_db: Any,
+) -> None:
+    store = MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15)
+    mock_db["hotel_clustering_state"].insert_one(
         {
             "_id": "hotel-large",
             "latestSeq": 100,
@@ -174,7 +211,7 @@ async def test_subsequent_recluster_uses_dynamic_threshold_and_recovers_from_fai
     assert trigger.recluster_request.watermark_seq == 120
 
     # Simulate FAILED state with enough pending reviews; next arrival re-triggers generation 3
-    db["hotel_clustering_state"].update_one(
+    mock_db["hotel_clustering_state"].update_one(
         {"_id": "hotel-large"},
         {
             "$set": {
@@ -189,7 +226,7 @@ async def test_subsequent_recluster_uses_dynamic_threshold_and_recovers_from_fai
     )
     assert retry_trigger.recluster_request is not None
     assert retry_trigger.recluster_request.generation == 3
-    state = db["hotel_clustering_state"].find_one({"_id": "hotel-large"})
+    state = mock_db["hotel_clustering_state"].find_one({"_id": "hotel-large"})
     assert state["status"] == "PENDING"
     assert state["lastError"] is None
     assert state["failedAt"] is None

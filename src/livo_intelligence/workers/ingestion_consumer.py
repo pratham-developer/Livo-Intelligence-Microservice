@@ -97,12 +97,19 @@ class ReviewIngestionProcessor:
             try:
                 await self._publisher.publish_recluster_requested(outcome.recluster_request)
             except ReclusterPublishError:
-                if outcome.previous_status is not None:
-                    with contextlib.suppress(IngestionStoreError):
+                if outcome.revert_snapshot is not None:
+                    try:
                         await self._store.revert_pending_transition(
                             hotel_id=event.hotel_id,
                             generation=outcome.recluster_request.generation,
-                            previous_status=outcome.previous_status,
+                            snapshot=outcome.revert_snapshot,
+                        )
+                    except IngestionStoreError:
+                        _logger.error(
+                            "ingestion.revert_pending_failed",
+                            hotel_id=event.hotel_id,
+                            generation=outcome.recluster_request.generation,
+                            exc_info=True,
                         )
                 return "requeue"
 

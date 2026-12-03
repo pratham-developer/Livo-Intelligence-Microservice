@@ -1,24 +1,19 @@
 import json
+from datetime import UTC, datetime
 from typing import Any
 
-import mongomock
 import pytest
 
 from livo_intelligence.db.ingestion_store import (
     IngestionStoreError,
     MongoReviewIngestionStore,
 )
-from livo_intelligence.domain import ReclusterRequestedEvent
+from livo_intelligence.domain import PendingRevertSnapshot, ReclusterRequestedEvent
 from livo_intelligence.messaging.publisher import ReclusterPublishError
 from livo_intelligence.workers.ingestion_consumer import (
     ReviewIngestionProcessor,
     handle_incoming_message,
 )
-
-
-def _mock_db() -> Any:
-    client: Any = mongomock.MongoClient()
-    return client["livo_intelligence"]
 
 
 class FakeReclusterPublisher:
@@ -34,8 +29,9 @@ class FakeReclusterPublisher:
 
 
 class FakeIncomingMessage:
-    def __init__(self, body: bytes) -> None:
+    def __init__(self, body: bytes, *, headers: dict[str, Any] | None = None) -> None:
         self.body = body
+        self.headers = headers or {}
         self.outcome: str | None = None
 
     async def ack(self, multiple: bool = False) -> None:
@@ -70,17 +66,22 @@ def _spring_boot_payload(
     ).encode("utf-8")
 
 
-async def test_valid_spring_boot_message_is_persisted_and_acked() -> None:
-    db = _mock_db()
-    store = MongoReviewIngestionStore(db, min_reviews_for_analysis=15)
+async def test_valid_spring_boot_message_ignores_amqp_headers_and_acks(mock_db: Any) -> None:
+    store = MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15)
     publisher = FakeReclusterPublisher()
     processor = ReviewIngestionProcessor(store=store, publisher=publisher)
 
-    msg = FakeIncomingMessage(_spring_boot_payload())
+    msg = FakeIncomingMessage(
+        _spring_boot_payload(),
+        headers={
+            "__TypeId__": "com.pratham.livo.dto.message.ReviewCreatedMessage",
+            "spring_returned_message_correlation": "evt-d424074b-de0e-477e-90ae-646c11f94d39",
+        },
+    )
     await handle_incoming_message(msg, processor)
 
     assert msg.outcome == "ack"
-    saved = db["hotel_reviews"].find_one({"_id": "review-56"})
+    saved = mock_db["hotel_reviews"].find_one({"_id": "review-56"})
     assert saved is not None
     assert saved["hotelId"] == "hotel-7"
     assert saved["seq"] == 1
@@ -94,6 +95,19 @@ async def test_valid_spring_boot_message_is_persisted_and_acked() -> None:
         b"\xff\xfe\xfd",
         b"{not-valid-json",
         json.dumps({"schemaVersion": 1, "eventType": "ReviewCreated"}).encode("utf-8"),
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "eventId": "evt-1",
+                "eventType": "ReviewCreated",
+                "occurredAt": "2025-08-18T18:30:00Z",
+                "reviewId": "rev-1",
+                "hotelId": "hotel-1",
+                "rating": 3,
+                "content": "Okay",
+                "unexpectedExtraField": "reject-me",
+            }
+        ).encode("utf-8"),
         json.dumps(
             {
                 "schemaVersion": 1,
@@ -120,10 +134,12 @@ async def test_valid_spring_boot_message_is_persisted_and_acked() -> None:
         ).encode("utf-8"),
     ],
 )
-async def test_malformed_or_invalid_payload_is_rejected_without_requeue(bad_body: bytes) -> None:
-    db = _mock_db()
+async def test_malformed_or_invalid_payload_is_rejected_without_requeue(
+    mock_db: Any,
+    bad_body: bytes,
+) -> None:
     processor = ReviewIngestionProcessor(
-        store=MongoReviewIngestionStore(db, min_reviews_for_analysis=15),
+        store=MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15),
         publisher=FakeReclusterPublisher(),
     )
     msg = FakeIncomingMessage(bad_body)
@@ -133,10 +149,9 @@ async def test_malformed_or_invalid_payload_is_rejected_without_requeue(bad_body
     assert msg.outcome == "reject:requeue=False"
 
 
-async def test_conflicting_hotel_id_is_rejected_without_requeue() -> None:
-    db = _mock_db()
+async def test_conflicting_hotel_id_is_rejected_without_requeue(mock_db: Any) -> None:
     processor = ReviewIngestionProcessor(
-        store=MongoReviewIngestionStore(db, min_reviews_for_analysis=15),
+        store=MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15),
         publisher=FakeReclusterPublisher(),
     )
 
@@ -150,9 +165,8 @@ async def test_conflicting_hotel_id_is_rejected_without_requeue() -> None:
     assert conflict.outcome == "reject:requeue=False"
 
 
-async def test_backlog_of_650_messages_coalesces_one_recluster_per_hotel() -> None:
-    db = _mock_db()
-    store = MongoReviewIngestionStore(db, min_reviews_for_analysis=15)
+async def test_backlog_of_650_messages_coalesces_one_recluster_per_hotel(mock_db: Any) -> None:
+    store = MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15)
     publisher = FakeReclusterPublisher()
     processor = ReviewIngestionProcessor(store=store, publisher=publisher)
 
@@ -184,7 +198,7 @@ async def test_backlog_of_650_messages_coalesces_one_recluster_per_hotel() -> No
         await handle_incoming_message(msg, processor)
         assert msg.outcome == "ack"
 
-    assert db["hotel_reviews"].count_documents({}) == 645
+    assert mock_db["hotel_reviews"].count_documents({}) == 645
     assert len(publisher.published) == 15
     assert {event.hotel_id for event in publisher.published} == {
         f"hotel-{i}" for i in range(1, 16)
@@ -192,9 +206,10 @@ async def test_backlog_of_650_messages_coalesces_one_recluster_per_hotel() -> No
     assert all(event.generation == 1 and event.watermark_seq == 15 for event in publisher.published)
 
 
-async def test_publish_failure_reverts_pending_state_and_requeues_for_clean_recovery() -> None:
-    db = _mock_db()
-    store = MongoReviewIngestionStore(db, min_reviews_for_analysis=15)
+async def test_publish_failure_restores_prior_state_and_generation_for_retry(
+    mock_db: Any,
+) -> None:
+    store = MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15)
     publisher = FakeReclusterPublisher(fail_times=1)
     processor = ReviewIngestionProcessor(store=store, publisher=publisher)
 
@@ -208,13 +223,51 @@ async def test_publish_failure_reverts_pending_state_and_requeues_for_clean_reco
     assert trigger_msg.outcome == "nack:requeue=True"
     assert publisher.published == []
 
-    # State was reverted cleanly so redelivery re-transitions and publishes
+    reverted_state = mock_db["hotel_clustering_state"].find_one({"_id": "hotel-1"})
+    assert reverted_state["status"] == "INSUFFICIENT_DATA"
+    assert reverted_state["requestedGeneration"] is None
+
+    # Redelivery re-transitions cleanly using generation 1 (not skipped to generation 2)
     redelivery = FakeIncomingMessage(_spring_boot_payload(review_id="r-15", hotel_id="hotel-1"))
     await handle_incoming_message(redelivery, processor)
     assert redelivery.outcome == "ack"
     assert len(publisher.published) == 1
     assert publisher.published[0].hotel_id == "hotel-1"
+    assert publisher.published[0].generation == 1
     assert publisher.published[0].watermark_seq == 15
+
+
+async def test_publish_failure_from_failed_state_restores_error_metadata(mock_db: Any) -> None:
+    failed_at = datetime(2026, 12, 3, 11, 0, tzinfo=UTC)
+    mock_db["hotel_clustering_state"].insert_one(
+        {
+            "_id": "hotel-failed",
+            "latestSeq": 20,
+            "lastClusteredSeq": 15,
+            "totalReviewCount": 20,
+            "analyzedReviewCount": 15,
+            "pendingReviewCount": 9,
+            "status": "FAILED",
+            "requestedGeneration": 2,
+            "publishedGeneration": 1,
+            "lastError": "upstream outage",
+            "failedAt": failed_at,
+        }
+    )
+    store = MongoReviewIngestionStore(mock_db, min_reviews_for_analysis=15)
+    processor = ReviewIngestionProcessor(
+        store=store,
+        publisher=FakeReclusterPublisher(fail_times=1),
+    )
+
+    msg = FakeIncomingMessage(_spring_boot_payload(review_id="r-retry", hotel_id="hotel-failed"))
+    await handle_incoming_message(msg, processor)
+
+    assert msg.outcome == "nack:requeue=True"
+    state = mock_db["hotel_clustering_state"].find_one({"_id": "hotel-failed"})
+    assert state["status"] == "FAILED"
+    assert state["requestedGeneration"] == 2
+    assert state["lastError"] == "upstream outage"
 
 
 async def test_transient_store_error_nacks_with_requeue() -> None:
@@ -226,7 +279,7 @@ async def test_transient_store_error_nacks_with_requeue() -> None:
             raise IngestionStoreError("temporary mongo error")
 
         async def revert_pending_transition(
-            self, *, hotel_id: str, generation: int, previous_status: Any
+            self, *, hotel_id: str, generation: int, snapshot: PendingRevertSnapshot
         ) -> None:
             pass
 

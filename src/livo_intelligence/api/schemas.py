@@ -6,14 +6,14 @@ from pydantic import Field
 
 from livo_intelligence.domain import (
     AnalysisStatus,
-    ApiResponseModel,
     ClusteringLifecycleStatus,
     HotelAnalysisSnapshot,
+    StrictBoundaryModel,
     TopicSummary,
 )
 
 
-class _HotelAnalysisHeader(ApiResponseModel):
+class _HotelAnalysisHeader(StrictBoundaryModel):
     """Shared freshness and count metadata across Hotel Analysis endpoints."""
 
     hotel_id: str = Field(alias="hotelId")

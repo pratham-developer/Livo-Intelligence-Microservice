@@ -47,8 +47,8 @@ class MongoDocumentModel(BaseModel):
     )
 
 
-class ApiResponseModel(BaseModel):
-    """Base Pydantic model for strict outbound API contracts."""
+class StrictBoundaryModel(BaseModel):
+    """Base Pydantic model for strict inbound/outbound JSON contracts."""
 
     model_config = ConfigDict(
         populate_by_name=True,
@@ -132,7 +132,7 @@ class HotelAnalysisSnapshot(BaseModel):
         return self.state.status
 
 
-class ReviewCreatedEvent(MongoDocumentModel):
+class ReviewCreatedEvent(StrictBoundaryModel):
     """Inbound ReviewCreated event payload emitted by Spring Boot."""
 
     schema_version: Literal[1] = Field(alias="schemaVersion")
@@ -151,7 +151,7 @@ class ReviewCreatedEvent(MongoDocumentModel):
         return _require_non_blank_text(value)
 
 
-class ReclusterRequestedEvent(ApiResponseModel):
+class ReclusterRequestedEvent(StrictBoundaryModel):
     """Outbound HotelReclusterRequested event published to RabbitMQ."""
 
     schema_version: Literal[1] = Field(default=1, alias="schemaVersion")
@@ -166,10 +166,19 @@ class ReclusterRequestedEvent(ApiResponseModel):
     watermark_seq: int = Field(alias="watermarkSeq", ge=1)
 
 
+class PendingRevertSnapshot(BaseModel):
+    """Prior Clustering State fields captured before transitioning to PENDING."""
+
+    status: ClusteringLifecycleStatus
+    requested_generation: int | None
+    last_error: str | None
+    failed_at: datetime | None
+
+
 class IngestionOutcome(BaseModel):
     """Result of ingesting one ReviewCreated event."""
 
     duplicate: bool
     seq: int | None = None
-    previous_status: ClusteringLifecycleStatus | None = None
+    revert_snapshot: PendingRevertSnapshot | None = None
     recluster_request: ReclusterRequestedEvent | None = None
