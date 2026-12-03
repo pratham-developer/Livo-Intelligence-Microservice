@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 _SENTENCE_BOUNDARY_RE = re.compile(r"[.!?;।\n]+")
 _STRONG_CONNECTOR_RE = re.compile(
-    r"(?:\s*,\s*|\s+)\b(?:but|however|although|yet|though|lekin|magar|halanki|halaanki)\b(?:\s*,\s*|\s+)",
+    r"(?:\s*,\s*|\s+)\b(?:but|however|although|yet|lekin|magar|halanki)\b(?:\s*,\s*|\s+)",
     re.IGNORECASE,
 )
 _AMBIGUOUS_PAR_RE = re.compile(r"(?:\s*,\s*|\s+)\bpar\b(?:\s*,\s*|\s+)", re.IGNORECASE)
@@ -34,9 +34,8 @@ class Snippet(BaseModel):
     rating: int = Field(ge=1, le=5)
 
 
-def _clean_fragment(fragment: str) -> str:
-    cleaned = _WHITESPACE_RE.sub(" ", fragment).strip(" \t\r\n,;:-")
-    return cleaned
+def _clean_clause(clause: str) -> str:
+    return _WHITESPACE_RE.sub(" ", clause).strip(" \t\r\n,;:-")
 
 
 def _word_count(text: str) -> int:
@@ -44,20 +43,20 @@ def _word_count(text: str) -> int:
 
 
 def _split_on_par_safely(clause: str) -> list[str]:
-    """Split on Hinglish 'par' only when both sides look like multi-word clauses."""
+    """Split on Hinglish 'par' when the left side is a multi-word clause, avoiding locatives."""
     parts = _AMBIGUOUS_PAR_RE.split(clause)
     if len(parts) <= 1:
         return [clause]
 
     merged: list[str] = []
-    buffer = _clean_fragment(parts[0])
-    for nxt_raw in parts[1:]:
-        nxt = _clean_fragment(nxt_raw)
-        if _word_count(buffer) >= 2 and _word_count(nxt) >= 2:
+    buffer = _clean_clause(parts[0])
+    for raw_clause in parts[1:]:
+        next_clause = _clean_clause(raw_clause)
+        if _word_count(buffer) >= 2 and _word_count(next_clause) >= 1:
             merged.append(buffer)
-            buffer = nxt
+            buffer = next_clause
         else:
-            buffer = f"{buffer} par {nxt}".strip()
+            buffer = f"{buffer} par {next_clause}".strip()
     if buffer:
         merged.append(buffer)
     return merged
@@ -71,18 +70,18 @@ def split_review_into_snippets(review: ReviewInput) -> list[Snippet]:
 
     raw_clauses: list[str] = []
     for sentence in _SENTENCE_BOUNDARY_RE.split(normalized):
-        sentence_clean = _clean_fragment(sentence)
+        sentence_clean = _clean_clause(sentence)
         if not sentence_clean:
             continue
         for strong_part in _STRONG_CONNECTOR_RE.split(sentence_clean):
-            part_clean = _clean_fragment(strong_part)
+            part_clean = _clean_clause(strong_part)
             if not part_clean:
                 continue
             raw_clauses.extend(_split_on_par_safely(part_clean))
 
     snippets: list[Snippet] = []
     for clause in raw_clauses:
-        cleaned = _clean_fragment(clause)
+        cleaned = _clean_clause(clause)
         if len(_ALNUM_RE.findall(cleaned)) < 3:
             continue
         snippets.append(

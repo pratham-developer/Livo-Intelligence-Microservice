@@ -6,6 +6,8 @@ from typing import Protocol
 import numpy as np
 from numpy.typing import NDArray
 
+from livo_intelligence.config import ServiceSettings
+
 
 class EmbeddingEncoder(Protocol):
     """Narrow seam for generating normalized vector embeddings for Snippets."""
@@ -27,6 +29,12 @@ def l2_normalize_rows(vectors: NDArray[np.float32]) -> NDArray[np.float32]:
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     safe_norms = np.where(norms > 0.0, norms, 1.0)
     return (vectors / safe_norms).astype(np.float32, copy=False)
+
+
+def l2_normalize_vector(vector: NDArray[np.float32]) -> NDArray[np.float32]:
+    """Normalize a 1D vector to unit L2 length."""
+    norm = float(np.linalg.norm(vector))
+    return (vector / norm).astype(np.float32, copy=False) if norm > 0.0 else vector
 
 
 class SentenceTransformerEncoder:
@@ -60,3 +68,8 @@ class SentenceTransformerEncoder:
             show_progress_bar=False,
         )
         return l2_normalize_rows(np.asarray(raw, dtype=np.float32))
+
+
+def create_embedding_encoder(settings: ServiceSettings) -> SentenceTransformerEncoder:
+    """Construct the configured local EmbeddingEncoder from ServiceSettings."""
+    return SentenceTransformerEncoder(model_name=settings.embedding_model)

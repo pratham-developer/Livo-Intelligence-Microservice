@@ -61,16 +61,27 @@ def test_split_handles_additional_contrastive_connectors(
     assert [s.text for s in snippets] == expected
 
 
-def test_split_does_not_fragment_short_hinglish_locative_par() -> None:
-    review = ReviewInput(
+def test_split_handles_par_contrastive_vs_locative() -> None:
+    locative = ReviewInput(
         review_id="rev-loc",
         hotel_id="hotel-7",
         rating=2,
         content="Reception par koi staff nahi tha.",
     )
+    contrastive = ReviewInput(
+        review_id="rev-con",
+        hotel_id="hotel-7",
+        rating=3,
+        content="Room clean hai par slow.",
+    )
 
-    snippets = split_review_into_snippets(review)
-    assert [s.text for s in snippets] == ["Reception par koi staff nahi tha"]
+    assert [s.text for s in split_review_into_snippets(locative)] == [
+        "Reception par koi staff nahi tha"
+    ]
+    assert [s.text for s in split_review_into_snippets(contrastive)] == [
+        "Room clean hai",
+        "slow",
+    ]
 
 
 def test_preprocess_reviews_skips_blank_or_punctuation_only_reviews() -> None:

@@ -2,16 +2,25 @@
 
 from collections import defaultdict
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
 from pydantic import BaseModel, Field
 from sklearn.cluster import HDBSCAN
+from sklearn.decomposition import PCA
 from umap.umap_ import UMAP
 
-from livo_intelligence.nlp.embeddings import EmbeddingEncoder, l2_normalize_rows
+from livo_intelligence.nlp.embeddings import (
+    EmbeddingEncoder,
+    l2_normalize_rows,
+    l2_normalize_vector,
+)
 from livo_intelligence.nlp.preprocessing import Snippet
+
+AlgorithmVersion = Literal["hdbscan-v1", "llm-fallback-v1"]
+
+_MIN_MEAN_CENTROID_COSINE = 0.50
 
 
 class ClusteringConfig(BaseModel):
@@ -19,7 +28,6 @@ class ClusteringConfig(BaseModel):
 
     min_reviews_for_analysis: int = Field(default=15, ge=1)
     noise_similarity_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
-    min_cluster_coherence: float = Field(default=0.45, ge=0.0, le=1.0)
     max_representatives_per_cluster: int = Field(default=15, ge=1)
     umap_n_components: int = Field(default=8, ge=2)
     umap_n_neighbors: int = Field(default=15, ge=2)
@@ -43,7 +51,7 @@ class ClusteringResult(BaseModel):
     dropped_noise_count: int = Field(ge=0)
     soft_assigned_noise_count: int = Field(ge=0)
     requires_llm_fallback: bool
-    algorithm_version: str
+    algorithm_version: AlgorithmVersion
 
 
 def _reduce_for_clustering(
@@ -55,21 +63,25 @@ def _reduce_for_clustering(
         return embeddings
 
     target_components = min(config.umap_n_components, n_dims, max(2, n_samples - 3))
-    n_neighbors = min(config.umap_n_neighbors, max(3, n_samples // 4), n_samples - 1)
-    init_mode = "spectral" if n_samples >= 25 else "random"
+    if n_samples < 25:
+        if n_dims <= config.umap_n_components:
+            return embeddings
+        pca = PCA(n_components=target_components, random_state=config.random_state)
+        return np.asarray(pca.fit_transform(embeddings), dtype=np.float32)
 
-    umap_cls = cast(Any, UMAP)
-    reducer = umap_cls(
+    n_neighbors = min(config.umap_n_neighbors, max(4, n_samples // 4), n_samples - 1)
+    umap_cls = cast(type[object], UMAP)
+    reducer: object = umap_cls(  # type: ignore[call-arg]
         n_components=target_components,
         n_neighbors=n_neighbors,
-        min_dist=0.0,
+        min_dist=0.1,
         metric="cosine",
-        init=init_mode,
+        init="spectral",
         random_state=config.random_state,
         n_jobs=1,
         compatibility_layout=False,
     )
-    reduced = reducer.fit_transform(embeddings)
+    reduced = reducer.fit_transform(embeddings)  # type: ignore[attr-defined]
     return np.asarray(reduced, dtype=np.float32)
 
 
@@ -79,23 +91,19 @@ def _compute_min_cluster_size(n_snippets: int) -> int:
     return min(scaled, upper_bound)
 
 
-def _normalize_vector(vec: NDArray[np.float32]) -> NDArray[np.float32]:
-    norm = float(np.linalg.norm(vec))
-    return (vec / norm).astype(np.float32, copy=False) if norm > 0.0 else vec
-
-
-def _fallback_result(
+def _empty_result(
     *,
-    snippet_count: int,
+    snippets: Sequence[Snippet],
     review_count: int,
     min_reviews_for_analysis: int,
 ) -> ClusteringResult:
+    can_fallback = len(snippets) > 0 and review_count >= min_reviews_for_analysis
     return ClusteringResult(
         clusters=[],
-        dropped_noise_count=snippet_count,
+        dropped_noise_count=len(snippets),
         soft_assigned_noise_count=0,
-        requires_llm_fallback=review_count >= min_reviews_for_analysis,
-        algorithm_version="llm-fallback-v1",
+        requires_llm_fallback=can_fallback,
+        algorithm_version="llm-fallback-v1" if can_fallback else "hdbscan-v1",
     )
 
 
@@ -109,8 +117,8 @@ def cluster_snippets(
     """Embed, reduce, and cluster Snippets with noise soft-assignment and fallback detection."""
     cfg = config or ClusteringConfig()
     if len(snippets) < 4:
-        return _fallback_result(
-            snippet_count=len(snippets),
+        return _empty_result(
+            snippets=snippets,
             review_count=review_count,
             min_reviews_for_analysis=cfg.min_reviews_for_analysis,
         )
@@ -136,37 +144,29 @@ def cluster_snippets(
         else:
             grouped_indices[label].append(idx)
 
-    # Filter incoherent clusters or unrelated stragglers pulled in by local UMAP graphs
-    coherent_groups: dict[int, list[int]] = {}
+    # Dissolve purely random/uncorrelated UMAP groups while preserving valid HDBSCAN clusters
+    valid_groups: dict[int, list[int]] = {}
     for cid in sorted(grouped_indices.keys()):
         member_indices = grouped_indices[cid]
-        centroid = _normalize_vector(embeddings[member_indices].mean(axis=0))
-        sims = [float(np.dot(embeddings[idx], centroid)) for idx in member_indices]
-        if float(np.mean(sims)) < cfg.min_cluster_coherence:
-            noise_indices.extend(member_indices)
-            continue
-
-        kept: list[int] = []
-        for idx, sim in zip(member_indices, sims, strict=True):
-            if sim >= cfg.min_cluster_coherence:
-                kept.append(idx)
-            else:
-                noise_indices.append(idx)
-        if len(kept) >= 2:
-            coherent_groups[cid] = kept
+        centroid = l2_normalize_vector(embeddings[member_indices].mean(axis=0))
+        mean_cos = float(
+            np.mean([float(np.dot(embeddings[idx], centroid)) for idx in member_indices])
+        )
+        if mean_cos >= _MIN_MEAN_CENTROID_COSINE:
+            valid_groups[cid] = member_indices
         else:
-            noise_indices.extend(kept)
+            noise_indices.extend(member_indices)
 
-    if not coherent_groups:
-        return _fallback_result(
-            snippet_count=len(snippets),
+    if not valid_groups:
+        return _empty_result(
+            snippets=snippets,
             review_count=review_count,
             min_reviews_for_analysis=cfg.min_reviews_for_analysis,
         )
 
-    sorted_cluster_ids = sorted(coherent_groups.keys())
+    sorted_cluster_ids = sorted(valid_groups.keys())
     centroids = {
-        cid: _normalize_vector(embeddings[coherent_groups[cid]].mean(axis=0))
+        cid: l2_normalize_vector(embeddings[valid_groups[cid]].mean(axis=0))
         for cid in sorted_cluster_ids
     }
 
@@ -180,15 +180,15 @@ def cluster_snippets(
         )
         similarity = float(np.dot(snippet_vec, centroids[best_cid]))
         if similarity >= cfg.noise_similarity_threshold:
-            coherent_groups[best_cid].append(idx)
+            valid_groups[best_cid].append(idx)
             soft_assigned += 1
         else:
             dropped_noise += 1
 
     clusters: list[TopicCluster] = []
     for output_id, cid in enumerate(sorted_cluster_ids):
-        member_indices = coherent_groups[cid]
-        centroid = _normalize_vector(embeddings[member_indices].mean(axis=0))
+        member_indices = valid_groups[cid]
+        centroid = l2_normalize_vector(embeddings[member_indices].mean(axis=0))
         ranked_indices = sorted(
             member_indices,
             key=lambda idx: float(np.dot(embeddings[idx], centroid)),
