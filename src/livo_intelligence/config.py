@@ -53,10 +53,19 @@ class ServiceSettings(BaseSettings):
     min_reviews_for_analysis: int = Field(default=15, ge=1)
     embedding_model: str = "AkshitaS/bhasha-embed-v0"
 
+    llm_provider: Literal["groq"] = "groq"
+    groq_api_key: SecretStr | None = None
+    groq_model: str = "qwen/qwen3.8-27b"
+    llm_batch_size: int = Field(default=45, ge=1, le=200)
+    llm_max_retries: int = Field(default=4, ge=0, le=10)
+    llm_base_backoff_seconds: float = Field(default=1.0, gt=0.0)
+    llm_timeout_seconds: float = Field(default=45.0, gt=0.0)
+
     @field_validator(
         "api_host",
         "mongodb_database",
         "embedding_model",
+        "groq_model",
         "rabbitmq_review_exchange",
         "rabbitmq_review_routing_key",
         "rabbitmq_review_queue",
@@ -97,4 +106,13 @@ class ServiceSettings(BaseSettings):
         stripped = self.internal_api_key.get_secret_value().strip()
         if not stripped:
             raise ConfigurationError("INTERNAL_API_KEY must not be blank.")
+        return SecretStr(stripped)
+
+    def require_groq_api_key(self) -> SecretStr:
+        """Return a non-blank Groq API key or fail closed."""
+        if self.groq_api_key is None:
+            raise ConfigurationError("GROQ_API_KEY must be configured for the Groq LLM provider.")
+        stripped = self.groq_api_key.get_secret_value().strip()
+        if not stripped:
+            raise ConfigurationError("GROQ_API_KEY must not be blank.")
         return SecretStr(stripped)
