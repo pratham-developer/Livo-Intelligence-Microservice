@@ -110,7 +110,7 @@ class E2ELLMProvider:
             if "clean" in sample_text or "saaf" in sample_text:
                 topics.append(
                     {
-                        "clusterId": cluster["clusterId"],
+                        "clusterIds": [cluster["clusterId"]],
                         "name": "Cleanliness",
                         "description": "Room and bathroom hygiene",
                         "summary": "Guests praise clean rooms and bathrooms.",
@@ -119,7 +119,7 @@ class E2ELLMProvider:
             else:
                 topics.append(
                     {
-                        "clusterId": cluster["clusterId"],
+                        "clusterIds": [cluster["clusterId"]],
                         "name": "Wi-Fi & Connectivity",
                         "description": "Internet reliability",
                         "summary": "Guests report slow Wi-Fi speed.",

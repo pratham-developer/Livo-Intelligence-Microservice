@@ -1,9 +1,12 @@
 import json
+from collections.abc import Sequence
 
+import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 from livo_intelligence.nlp.clustering import ClusteringResult, TopicCluster
-from livo_intelligence.nlp.preprocessing import Snippet
+from livo_intelligence.nlp.preprocessing import ReviewInput, Snippet
 from livo_intelligence.nlp.sentiment import (
     LLMOutputValidationError,
     SentimentPolarity,
@@ -11,6 +14,7 @@ from livo_intelligence.nlp.sentiment import (
     classify_snippets_sentiment,
 )
 from livo_intelligence.nlp.topic_synthesis import synthesize_topics
+from livo_intelligence.pipeline.analyzer import analyze_hotel_corpus
 
 
 class FakeLLMProvider:
@@ -161,13 +165,13 @@ async def test_synthesize_topics_consolidates_clusters_in_single_llm_call_with_t
                 {
                     "topics": [
                         {
-                            "clusterId": 0,
+                            "clusterIds": [0],
                             "name": "Food & Dining",
                             "description": "Breakfast and dining quality",
                             "summary": "Mixed reviews on breakfast taste and freshness.",
                         },
                         {
-                            "clusterId": 1,
+                            "clusterIds": [1],
                             "name": "Cleanliness",
                             "description": "Room and bathroom hygiene",
                             "summary": "Guests consistently praise spotless rooms.",
@@ -244,6 +248,289 @@ async def test_synthesize_topics_invokes_llm_fallback_on_zero_clusters_with_max_
     assert len(topics) == 1
     assert topics[0].name == "Overall Stay"
     assert topics[0].review_count == 5
+
+
+async def test_synthesize_topics_consolidates_merged_clusters_and_deduplicates_reviews() -> None:
+    stay_pos = [
+        _snippet(0, "r-1", "Stay was great", rating=5),
+        _snippet(0, "r-2", "Enjoyed stay", rating=4),
+    ]
+    stay_neg = [
+        _snippet(1, "r-2", "Stay felt overpriced", rating=2),
+        _snippet(0, "r-3", "Stay was disappointing", rating=2),
+    ]
+    wifi = [
+        _snippet(0, "r-4", "Wifi fast", rating=5),
+        _snippet(0, "r-5", "Wifi reliable", rating=5),
+        _snippet(0, "r-6", "Wifi great", rating=5),
+        _snippet(0, "r-7", "Wifi smooth", rating=5),
+    ]
+    sentiments: dict[str, SentimentPolarity] = {
+        "r-1#s0": "positive",
+        "r-2#s0": "positive",
+        "r-2#s1": "negative",  # ties r-2 within merged Overall Stay -> neutral
+        "r-3#s0": "negative",
+        "r-4#s0": "positive",
+        "r-5#s0": "positive",
+        "r-6#s0": "positive",
+        "r-7#s0": "positive",
+    }
+
+    clustering_result = ClusteringResult(
+        clusters=[
+            TopicCluster(
+                cluster_id=0,
+                snippets=stay_pos,
+                representative_snippets=stay_pos,
+                unique_review_ids=("r-1", "r-2"),
+                review_count=2,
+            ),
+            TopicCluster(
+                cluster_id=1,
+                snippets=wifi,
+                representative_snippets=wifi,
+                unique_review_ids=("r-4", "r-5", "r-6", "r-7"),
+                review_count=4,
+            ),
+            TopicCluster(
+                cluster_id=2,
+                snippets=stay_neg,
+                representative_snippets=stay_neg,
+                unique_review_ids=("r-2", "r-3"),
+                review_count=2,
+            ),
+        ],
+        dropped_noise_count=0,
+        soft_assigned_noise_count=0,
+        requires_llm_fallback=False,
+        algorithm_version="hdbscan-v1",
+    )
+
+    provider = FakeLLMProvider(
+        [
+            json.dumps(
+                {
+                    "topics": [
+                        {
+                            "clusterIds": [0, 2],
+                            "name": "Overall Stay",
+                            "description": "General stay experience",
+                            "summary": "Guests reported mixed impressions overall.",
+                        },
+                        {
+                            "clusterIds": [1],
+                            "name": "Wi-Fi & Connectivity",
+                            "description": "Internet reliability",
+                            "summary": "Guests praised fast Wi-Fi.",
+                        },
+                    ]
+                }
+            )
+        ]
+    )
+
+    topics = await synthesize_topics(
+        clustering_result=clustering_result,
+        all_snippets=[*stay_pos, *wifi, *stay_neg],
+        snippet_sentiments=sentiments,
+        llm_provider=provider,
+        generation=3,
+    )
+
+    assert len(topics) == 2
+    assert [t.name for t in topics] == ["Wi-Fi & Connectivity", "Overall Stay"]
+    merged = topics[1]
+    assert merged.topic_id == "gen3-topic-2"
+    assert merged.review_count == 3  # r-1, r-2 (deduped), r-3 — not 4
+    assert (merged.sentiment.positive, merged.sentiment.neutral, merged.sentiment.negative) == (
+        1,
+        1,
+        1,
+    )
+    assert merged.sentiment_label == "Mixed"
+    assert merged.positive_sentiment_percentage == 33.3
+
+
+@pytest.mark.parametrize(
+    "bad_topics",
+    [
+        # Missing cluster 1
+        [
+            {
+                "clusterIds": [0],
+                "name": "Cleanliness",
+                "description": "Room hygiene",
+                "summary": "Clean rooms.",
+            }
+        ],
+        # Duplicate cluster 0 across two topics
+        [
+            {
+                "clusterIds": [0],
+                "name": "Cleanliness",
+                "description": "Room hygiene",
+                "summary": "Clean rooms.",
+            },
+            {
+                "clusterIds": [0, 1],
+                "name": "Dining",
+                "description": "Food quality",
+                "summary": "Tasty breakfast.",
+            },
+        ],
+        # Out-of-range cluster ID 9
+        [
+            {
+                "clusterIds": [0, 9],
+                "name": "Cleanliness",
+                "description": "Room hygiene",
+                "summary": "Clean rooms.",
+            },
+            {
+                "clusterIds": [1],
+                "name": "Dining",
+                "description": "Food quality",
+                "summary": "Tasty breakfast.",
+            },
+        ],
+    ],
+)
+async def test_synthesize_topics_enforces_strict_cluster_partition(
+    bad_topics: list[dict[str, object]],
+) -> None:
+    c0 = [_snippet(0, "r-1", "Room clean")]
+    c1 = [_snippet(0, "r-2", "Food good")]
+    sentiments: dict[str, SentimentPolarity] = {"r-1#s0": "positive", "r-2#s0": "positive"}
+    clustering_result = ClusteringResult(
+        clusters=[
+            TopicCluster(
+                cluster_id=0,
+                snippets=c0,
+                representative_snippets=c0,
+                unique_review_ids=("r-1",),
+                review_count=1,
+            ),
+            TopicCluster(
+                cluster_id=1,
+                snippets=c1,
+                representative_snippets=c1,
+                unique_review_ids=("r-2",),
+                review_count=1,
+            ),
+        ],
+        dropped_noise_count=0,
+        soft_assigned_noise_count=0,
+        requires_llm_fallback=False,
+        algorithm_version="hdbscan-v1",
+    )
+
+    with pytest.raises(LLMOutputValidationError):
+        await synthesize_topics(
+            clustering_result=clustering_result,
+            all_snippets=[*c0, *c1],
+            snippet_sentiments=sentiments,
+            llm_provider=FakeLLMProvider([json.dumps({"topics": bad_topics})]),
+            generation=1,
+        )
+
+
+async def test_analyze_hotel_corpus_consolidates_clusters_end_to_end() -> None:
+    from livo_intelligence.nlp.clustering import ClusteringConfig
+    from livo_intelligence.nlp.embeddings import l2_normalize_rows
+
+    reviews: list[ReviewInput] = []
+    vectors: dict[str, list[float]] = {}
+    for i in range(6):
+        text = f"The stay was great {i}"
+        reviews.append(ReviewInput(review_id=f"p-{i}", hotel_id="h1", rating=5, content=text))
+        vec = [0.0] * 12
+        vec[0] = 1.0
+        vec[1] = 0.01 * i
+        vectors[text] = vec
+    for i in range(5):
+        text = f"The stay was disappointing {i}"
+        reviews.append(ReviewInput(review_id=f"n-{i}", hotel_id="h1", rating=2, content=text))
+        vec = [0.0] * 12
+        vec[4] = 1.0
+        vec[5] = 0.01 * i
+        vectors[text] = vec
+    for i in range(5):
+        text = f"Room cleanliness was spotless {i}"
+        reviews.append(ReviewInput(review_id=f"c-{i}", hotel_id="h1", rating=5, content=text))
+        vec = [0.0] * 12
+        vec[8] = 1.0
+        vec[9] = 0.01 * i
+        vectors[text] = vec
+
+    class LocalEncoder:
+        model_name = "fake-encoder"
+
+        def encode(self, texts: Sequence[str]) -> NDArray[np.float32]:
+            return l2_normalize_rows(
+                np.asarray([vectors[t] for t in texts], dtype=np.float32)
+            )
+
+    class ConsolidatingLLM:
+        model_name = "fake-qwen"
+
+        async def complete_json(self, *, system_prompt: str, user_prompt: str) -> str:
+            payload = json.loads(user_prompt)
+            if "snippets" in payload:
+                return json.dumps(
+                    {
+                        "items": [
+                            {
+                                "index": item["index"],
+                                "sentiment": (
+                                    "negative" if "disappointing" in item["text"] else "positive"
+                                ),
+                            }
+                            for item in payload["snippets"]
+                        ]
+                    }
+                )
+            stay_ids = [
+                c["clusterId"]
+                for c in payload["clusters"]
+                if "stay" in " ".join(c["representativeSnippets"]).lower()
+            ]
+            clean_ids = [
+                c["clusterId"] for c in payload["clusters"] if c["clusterId"] not in stay_ids
+            ]
+            return json.dumps(
+                {
+                    "topics": [
+                        {
+                            "clusterIds": stay_ids,
+                            "name": "Overall Stay",
+                            "description": "General stay sentiment",
+                            "summary": "Mixed stay impressions.",
+                        },
+                        {
+                            "clusterIds": clean_ids,
+                            "name": "Room Cleanliness",
+                            "description": "Room hygiene",
+                            "summary": "Spotless rooms.",
+                        },
+                    ]
+                }
+            )
+
+    analysis = await analyze_hotel_corpus(
+        hotel_id="h1",
+        generation=2,
+        watermark_seq=16,
+        reviews=reviews,
+        encoder=LocalEncoder(),
+        llm_provider=ConsolidatingLLM(),
+        clustering_config=ClusteringConfig(min_reviews_for_analysis=15),
+    )
+
+    assert [t.name for t in analysis.topics] == ["Overall Stay", "Room Cleanliness"]
+    assert analysis.topics[0].review_count == 11
+    assert analysis.topics[0].sentiment.positive == 6
+    assert analysis.topics[0].sentiment.negative == 5
+    assert analysis.topics[1].review_count == 5
 
 
 async def test_classify_snippets_sentiment_deduplicates_identical_texts() -> None:

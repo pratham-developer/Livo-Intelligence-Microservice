@@ -21,13 +21,17 @@ from livo_intelligence.nlp.sentiment import (
 _MAX_FALLBACK_SNIPPETS = 40
 
 _CLUSTER_SYNTHESIS_SYSTEM_PROMPT = (
-    "You name and summarize hotel review themes discovered across English and Hinglish "
+    "You group and summarize hotel review themes discovered across English and Hinglish "
     "guest reviews. Given numbered clusters with representative snippets and sentiment "
-    "counts, return a concise English Topic name (2-4 words), a short description, and a "
-    "1-2 sentence neutral analytical summary reflecting the sentiment counts. Do NOT "
-    "mention individual review IDs. Respond ONLY with compact single-line JSON (no "
-    "indentation or extra whitespace) matching "
-    '{"topics":[{"clusterId":<int>,"name":"...","description":"...","summary":"..."}]}.'
+    "counts, consolidate redundant or polarity-split clusters covering the same theme "
+    "(for example positive and negative general stay feedback) into clear, distinct English "
+    "Topics (aim for 3 to 7 Topics while keeping genuinely separate hotel aspects such as "
+    "cleanliness, staff, room comfort, dining, connectivity, or noise distinct). Assign "
+    "every input clusterId to exactly one Topic, include a concise Topic name (2-4 words), "
+    "short description, and 1-2 sentence neutral analytical summary reflecting the combined "
+    "sentiments. Do NOT mention individual review IDs. Respond ONLY with compact single-line "
+    "JSON (no indentation or extra whitespace) matching "
+    '{"topics":[{"clusterIds":[<int>,...],"name":"...","description":"...","summary":"..."}]}.'
 )
 
 _FALLBACK_DISCOVERY_SYSTEM_PROMPT = (
@@ -61,13 +65,13 @@ class _TopicTextFields(BaseModel):
 
 
 class _SynthesizedClusterItem(_TopicTextFields):
-    cluster_id: int = Field(alias="clusterId", ge=0)
+    cluster_ids: list[int] = Field(alias="clusterIds", min_length=1)
 
 
 class _ClusterSynthesisResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    topics: list[_SynthesizedClusterItem]
+    topics: list[_SynthesizedClusterItem] = Field(min_length=1)
 
 
 class _FallbackTopicItem(_TopicTextFields):
@@ -142,11 +146,10 @@ async def _synthesize_from_clusters(
     llm_provider: LLMProvider,
     generation: int,
 ) -> list[TopicSummary]:
-    per_cluster_stats: dict[int, TopicSentimentAggregate] = {}
+    cluster_by_id = {cluster.cluster_id: cluster for cluster in clustering_result.clusters}
     payload_clusters = []
     for cluster in clustering_result.clusters:
         aggregate = aggregate_topic_sentiment(cluster, snippet_sentiments)
-        per_cluster_stats[cluster.cluster_id] = aggregate
         payload_clusters.append(
             {
                 "clusterId": cluster.cluster_id,
@@ -168,23 +171,26 @@ async def _synthesize_from_clusters(
             f"Topic synthesis output failed schema validation: {exc}"
         ) from exc
 
-    by_cluster_id: dict[int, _SynthesizedClusterItem] = {}
+    seen_cluster_ids: set[int] = set()
+    drafts: list[_TopicDraft] = []
     for item in parsed.topics:
-        if item.cluster_id not in per_cluster_stats or item.cluster_id in by_cluster_id:
-            raise LLMOutputValidationError(
-                f"Unexpected or duplicate clusterId {item.cluster_id} in synthesis output."
-            )
-        by_cluster_id[item.cluster_id] = item
+        merged_snippets: list[Snippet] = []
+        for cid in item.cluster_ids:
+            matched_cluster = cluster_by_id.get(cid)
+            if matched_cluster is None or cid in seen_cluster_ids:
+                raise LLMOutputValidationError(
+                    f"Unexpected or duplicate clusterId {cid} in synthesis output."
+                )
+            seen_cluster_ids.add(cid)
+            merged_snippets.extend(matched_cluster.snippets)
+        merged_aggregate = aggregate_snippets_sentiment(merged_snippets, snippet_sentiments)
+        drafts.append(_TopicDraft(text=item, aggregate=merged_aggregate))
 
-    if len(by_cluster_id) != len(clustering_result.clusters):
+    if len(seen_cluster_ids) != len(cluster_by_id):
         raise LLMOutputValidationError(
             "Topic synthesis did not cover every discovered cluster."
         )
 
-    drafts = [
-        _TopicDraft(text=synthesized, aggregate=per_cluster_stats[cid])
-        for cid, synthesized in by_cluster_id.items()
-    ]
     return _build_sorted_topic_summaries(drafts, generation=generation)
 
 

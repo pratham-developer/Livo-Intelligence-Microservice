@@ -77,7 +77,7 @@ class FakeLLMProvider:
             {
                 "topics": [
                     {
-                        "clusterId": cluster["clusterId"],
+                        "clusterIds": [cluster["clusterId"]],
                         "name": f"Topic {cluster['clusterId']}",
                         "description": "Hotel theme",
                         "summary": "Positive guest reviews.",
