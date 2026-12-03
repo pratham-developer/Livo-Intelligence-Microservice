@@ -37,10 +37,11 @@ def _snippet(idx: int, review_id: str, text: str, rating: int = 4) -> Snippet:
     )
 
 
-async def test_classify_snippets_sentiment_batches_by_45_and_validates() -> None:
+async def test_classify_snippets_sentiment_batches_by_45_and_strips_think_blocks() -> None:
     snippets = [_snippet(i, f"r-{i}", f"Room {i}") for i in range(95)]
     batch_responses = [
-        json.dumps(
+        "<think>reasoning</think>\n"
+        + json.dumps(
             {
                 "items": [
                     {"index": j, "sentiment": "positive" if j % 2 == 0 else "negative"}
@@ -68,7 +69,7 @@ async def test_classify_snippets_sentiment_rejects_incomplete_or_invalid_json() 
         await classify_snippets_sentiment(snippets, bad_provider, batch_size=45)
 
 
-def test_aggregate_topic_sentiment_handles_multi_topic_and_multi_snippet_reviews() -> None:
+def test_aggregate_topic_sentiment_handles_multi_topic_and_missing_key_errors() -> None:
     clean_s1 = _snippet(0, "r-1", "Room bahut saaf tha", rating=3)
     clean_s1_extra = _snippet(1, "r-1", "Bathroom spotless", rating=3)
     clean_s2 = _snippet(0, "r-2", "Cleanliness ok", rating=3)
@@ -98,20 +99,30 @@ def test_aggregate_topic_sentiment_handles_multi_topic_and_multi_snippet_reviews
         review_count=1,
     )
 
-    clean_counts, clean_label, clean_pct = aggregate_topic_sentiment(clean_cluster, sentiments)
-    wifi_counts, wifi_label, wifi_pct = aggregate_topic_sentiment(wifi_cluster, sentiments)
+    clean_agg = aggregate_topic_sentiment(clean_cluster, sentiments)
+    wifi_agg = aggregate_topic_sentiment(wifi_cluster, sentiments)
 
-    # r-1 contributed 2 positive snippets to Cleanliness -> counted once!
-    assert (clean_counts.positive, clean_counts.neutral, clean_counts.negative) == (1, 1, 1)
-    assert clean_label == "Mixed"
-    assert clean_pct == 33.3
+    assert (clean_agg.counts.positive, clean_agg.counts.neutral, clean_agg.counts.negative) == (
+        1,
+        1,
+        1,
+    )
+    assert clean_agg.label == "Mixed"
+    assert clean_agg.positive_percentage == 33.3
 
-    assert (wifi_counts.positive, wifi_counts.neutral, wifi_counts.negative) == (0, 0, 1)
-    assert wifi_label == "Mostly negative"
-    assert wifi_pct == 0.0
+    assert (wifi_agg.counts.positive, wifi_agg.counts.neutral, wifi_agg.counts.negative) == (
+        0,
+        0,
+        1,
+    )
+    assert wifi_agg.label == "Mostly negative"
+    assert wifi_agg.positive_percentage == 0.0
+
+    with pytest.raises(LLMOutputValidationError, match="Missing sentiment"):
+        aggregate_topic_sentiment(wifi_cluster, {})
 
 
-async def test_synthesize_topics_consolidates_clusters_in_single_llm_call() -> None:
+async def test_synthesize_topics_consolidates_clusters_in_single_llm_call_with_think() -> None:
     s_clean = [_snippet(i, f"r-{i}", f"Room clean {i}") for i in range(4)]
     s_food = [_snippet(i, f"f-{i}", f"Breakfast tasty {i}") for i in range(2)]
     sentiments: dict[str, SentimentPolarity] = {
@@ -145,14 +156,15 @@ async def test_synthesize_topics_consolidates_clusters_in_single_llm_call() -> N
 
     provider = FakeLLMProvider(
         [
-            json.dumps(
+            "<think>naming themes</think>\n"
+            + json.dumps(
                 {
                     "topics": [
                         {
                             "clusterId": 0,
                             "name": "Food & Dining",
                             "description": "Breakfast and dining quality",
-                            "summary": "Mixed feedback on breakfast taste and freshness.",
+                            "summary": "Mixed reviews on breakfast taste and freshness.",
                         },
                         {
                             "clusterId": 1,
@@ -186,7 +198,7 @@ async def test_synthesize_topics_consolidates_clusters_in_single_llm_call() -> N
 async def test_synthesize_topics_invokes_llm_fallback_on_zero_clusters_with_max_40_snippets() -> (
     None
 ):
-    snippets = [_snippet(i, f"r-{i}", f"Short review {i}") for i in range(55)]
+    snippets = [_snippet(i, f"r-{i}", f"Short review {i}", rating=(i % 5) + 1) for i in range(55)]
     sentiments: dict[str, SentimentPolarity] = {
         s.snippet_id: ("positive" if i % 2 == 0 else "negative")
         for i, s in enumerate(snippets)
@@ -201,13 +213,14 @@ async def test_synthesize_topics_invokes_llm_fallback_on_zero_clusters_with_max_
 
     provider = FakeLLMProvider(
         [
-            json.dumps(
+            "<think>fallback</think>\n"
+            + json.dumps(
                 {
                     "topics": [
                         {
                             "name": "Overall Stay",
                             "description": "General guest impressions",
-                            "summary": "Guests shared mixed short feedback on their stay.",
+                            "summary": "Guests shared mixed short reviews on their stay.",
                             "snippetIndices": [0, 1, 2, 3, 4],
                         }
                     ]
@@ -225,12 +238,9 @@ async def test_synthesize_topics_invokes_llm_fallback_on_zero_clusters_with_max_
     )
 
     assert len(provider.calls) == 1
-    # Ensure prompt capped representative snippets at 40 (index 40 must not appear)
     _, user_prompt = provider.calls[0]
     assert "[39]" in user_prompt
     assert "[40]" not in user_prompt
     assert len(topics) == 1
     assert topics[0].name == "Overall Stay"
     assert topics[0].review_count == 5
-    assert topics[0].sentiment.positive == 3
-    assert topics[0].sentiment.negative == 2

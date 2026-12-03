@@ -1,17 +1,19 @@
 """Consolidated single-call Topic synthesis and zero-cluster llm-fallback-v1."""
 
 import json
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from livo_intelligence.domain import SentimentCounts, TopicSummary
+from livo_intelligence.domain import TopicSummary
 from livo_intelligence.nlp.clustering import ClusteringResult
-from livo_intelligence.nlp.llm import LLMProvider
+from livo_intelligence.nlp.llm import LLMProvider, extract_json_payload
 from livo_intelligence.nlp.preprocessing import Snippet
 from livo_intelligence.nlp.sentiment import (
     LLMOutputValidationError,
     SentimentPolarity,
+    TopicSentimentAggregate,
     aggregate_snippets_sentiment,
     aggregate_topic_sentiment,
 )
@@ -20,7 +22,7 @@ _MAX_FALLBACK_SNIPPETS = 40
 
 _CLUSTER_SYNTHESIS_SYSTEM_PROMPT = (
     "You name and summarize hotel review themes discovered across English and Hinglish "
-    "guest feedback. Given numbered clusters with representative snippets and sentiment "
+    "guest reviews. Given numbered clusters with representative snippets and sentiment "
     "counts, return a concise English Topic name (2-4 words), a short description, and a "
     "1-2 sentence neutral analytical summary reflecting the sentiment counts. Do NOT "
     "mention individual review IDs. Respond ONLY with valid JSON matching "
@@ -28,7 +30,7 @@ _CLUSTER_SYNTHESIS_SYSTEM_PROMPT = (
 )
 
 _FALLBACK_DISCOVERY_SYSTEM_PROMPT = (
-    "You extract up to 5 recurring hotel feedback themes from numbered English and Hinglish "
+    "You extract recurring hotel review themes from numbered English and Hinglish "
     "guest review snippets when density clustering found no dense groups. For each theme, "
     "provide a concise English Topic name (2-4 words), short description, 1-2 sentence "
     "summary, and matching snippetIndices from the provided list. Respond ONLY with valid "
@@ -44,10 +46,9 @@ def _require_non_blank(value: str) -> str:
     return stripped
 
 
-class _SynthesizedClusterItem(BaseModel):
+class _TopicTextFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    cluster_id: int = Field(alias="clusterId", ge=0)
     name: str
     description: str
     summary: str
@@ -56,6 +57,10 @@ class _SynthesizedClusterItem(BaseModel):
     @classmethod
     def _non_blank(cls, value: str) -> str:
         return _require_non_blank(value)
+
+
+class _SynthesizedClusterItem(_TopicTextFields):
+    cluster_id: int = Field(alias="clusterId", ge=0)
 
 
 class _ClusterSynthesisResponse(BaseModel):
@@ -64,31 +69,69 @@ class _ClusterSynthesisResponse(BaseModel):
     topics: list[_SynthesizedClusterItem]
 
 
-class _FallbackTopicItem(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    name: str
-    description: str
-    summary: str
+class _FallbackTopicItem(_TopicTextFields):
     snippet_indices: list[int] = Field(alias="snippetIndices", min_length=1)
-
-    @field_validator("name", "description", "summary")
-    @classmethod
-    def _non_blank(cls, value: str) -> str:
-        return _require_non_blank(value)
 
 
 class _FallbackDiscoveryResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    topics: list[_FallbackTopicItem] = Field(min_length=1, max_length=5)
+    topics: list[_FallbackTopicItem] = Field(min_length=1)
 
 
-def _sample_evenly(snippets: Sequence[Snippet], limit: int) -> list[Snippet]:
+class _TopicDraft(BaseModel):
+    text: _TopicTextFields
+    aggregate: TopicSentimentAggregate
+
+
+def _sample_representative_snippets(snippets: Sequence[Snippet], limit: int) -> list[Snippet]:
+    """Select up to `limit` snippets stratified across ratings and deduplicated by review."""
     if len(snippets) <= limit:
         return list(snippets)
-    step = len(snippets) / limit
-    return [snippets[int(i * step)] for i in range(limit)]
+
+    by_rating: dict[int, list[Snippet]] = defaultdict(list)
+    seen_reviews: set[str] = set()
+    overflow: list[Snippet] = []
+    for snippet in snippets:
+        if snippet.review_id not in seen_reviews:
+            seen_reviews.add(snippet.review_id)
+            by_rating[snippet.rating].append(snippet)
+        else:
+            overflow.append(snippet)
+
+    selected: list[Snippet] = []
+    while len(selected) < limit and any(by_rating.values()):
+        for rating in sorted(by_rating.keys()):
+            bucket = by_rating[rating]
+            if bucket and len(selected) < limit:
+                selected.append(bucket.pop(0))
+
+    for snippet in overflow:
+        if len(selected) >= limit:
+            break
+        selected.append(snippet)
+    return selected
+
+
+def _build_sorted_topic_summaries(
+    drafts: Sequence[_TopicDraft],
+    *,
+    generation: int,
+) -> list[TopicSummary]:
+    ordered = sorted(drafts, key=lambda draft: draft.aggregate.review_count, reverse=True)
+    return [
+        TopicSummary(
+            topic_id=f"gen{generation}-topic-{idx}",
+            name=draft.text.name,
+            description=draft.text.description,
+            summary=draft.text.summary,
+            review_count=draft.aggregate.review_count,
+            sentiment=draft.aggregate.counts,
+            sentiment_label=draft.aggregate.label,
+            positive_sentiment_percentage=draft.aggregate.positive_percentage,
+        )
+        for idx, draft in enumerate(ordered, start=1)
+    ]
 
 
 async def _synthesize_from_clusters(
@@ -98,26 +141,27 @@ async def _synthesize_from_clusters(
     llm_provider: LLMProvider,
     generation: int,
 ) -> list[TopicSummary]:
-    per_cluster_stats = {}
+    per_cluster_stats: dict[int, TopicSentimentAggregate] = {}
     payload_clusters = []
     for cluster in clustering_result.clusters:
-        counts, label, positive_pct = aggregate_topic_sentiment(cluster, snippet_sentiments)
-        per_cluster_stats[cluster.cluster_id] = (cluster.review_count, counts, label, positive_pct)
+        aggregate = aggregate_topic_sentiment(cluster, snippet_sentiments)
+        per_cluster_stats[cluster.cluster_id] = aggregate
         payload_clusters.append(
             {
                 "clusterId": cluster.cluster_id,
-                "reviewCount": cluster.review_count,
-                "sentiment": counts.model_dump(),
+                "reviewCount": aggregate.review_count,
+                "sentiment": aggregate.counts.model_dump(),
                 "representativeSnippets": [s.text for s in cluster.representative_snippets],
             }
         )
 
-    raw_json = await llm_provider.complete_json(
+    raw_output = await llm_provider.complete_json(
         system_prompt=_CLUSTER_SYNTHESIS_SYSTEM_PROMPT,
         user_prompt=json.dumps({"clusters": payload_clusters}, ensure_ascii=False),
     )
+    cleaned_json = extract_json_payload(raw_output)
     try:
-        parsed = _ClusterSynthesisResponse.model_validate_json(raw_json)
+        parsed = _ClusterSynthesisResponse.model_validate_json(cleaned_json)
     except ValidationError as exc:
         raise LLMOutputValidationError(
             f"Topic synthesis output failed schema validation: {exc}"
@@ -136,35 +180,11 @@ async def _synthesize_from_clusters(
             "Topic synthesis did not cover every discovered cluster."
         )
 
-    unsorted_topics: list[tuple[int, str, str, str, SentimentCounts, str, float]] = []
-    for cid, synthesized in by_cluster_id.items():
-        review_count, counts, label, positive_pct = per_cluster_stats[cid]
-        unsorted_topics.append(
-            (
-                review_count,
-                synthesized.name,
-                synthesized.description,
-                synthesized.summary,
-                counts,
-                label,
-                positive_pct,
-            )
-        )
-
-    unsorted_topics.sort(key=lambda row: row[0], reverse=True)
-    return [
-        TopicSummary(
-            topic_id=f"gen{generation}-topic-{idx}",
-            name=row[1],
-            description=row[2],
-            summary=row[3],
-            review_count=row[0],
-            sentiment=row[4],
-            sentiment_label=row[5],
-            positive_sentiment_percentage=row[6],
-        )
-        for idx, row in enumerate(unsorted_topics, start=1)
+    drafts = [
+        _TopicDraft(text=synthesized, aggregate=per_cluster_stats[cid])
+        for cid, synthesized in by_cluster_id.items()
     ]
+    return _build_sorted_topic_summaries(drafts, generation=generation)
 
 
 async def _discover_fallback_topics(
@@ -174,22 +194,23 @@ async def _discover_fallback_topics(
     llm_provider: LLMProvider,
     generation: int,
 ) -> list[TopicSummary]:
-    sampled = _sample_evenly(all_snippets, _MAX_FALLBACK_SNIPPETS)
+    sampled = _sample_representative_snippets(all_snippets, _MAX_FALLBACK_SNIPPETS)
     lines = [f"[{idx}] {snippet.text}" for idx, snippet in enumerate(sampled)]
     user_prompt = "Snippets:\n" + "\n".join(lines)
 
-    raw_json = await llm_provider.complete_json(
+    raw_output = await llm_provider.complete_json(
         system_prompt=_FALLBACK_DISCOVERY_SYSTEM_PROMPT,
         user_prompt=user_prompt,
     )
+    cleaned_json = extract_json_payload(raw_output)
     try:
-        parsed = _FallbackDiscoveryResponse.model_validate_json(raw_json)
+        parsed = _FallbackDiscoveryResponse.model_validate_json(cleaned_json)
     except ValidationError as exc:
         raise LLMOutputValidationError(
             f"Fallback topic discovery output failed schema validation: {exc}"
         ) from exc
 
-    built_rows: list[tuple[int, str, str, str, SentimentCounts, str, float]] = []
+    drafts: list[_TopicDraft] = []
     for topic in parsed.topics:
         matched: list[Snippet] = []
         seen_indices: set[int] = set()
@@ -202,36 +223,10 @@ async def _discover_fallback_topics(
                 seen_indices.add(idx)
                 matched.append(sampled[idx])
 
-        counts, label, positive_pct, review_count = aggregate_snippets_sentiment(
-            matched,
-            snippet_sentiments,
-        )
-        built_rows.append(
-            (
-                review_count,
-                topic.name,
-                topic.description,
-                topic.summary,
-                counts,
-                label,
-                positive_pct,
-            )
-        )
+        aggregate = aggregate_snippets_sentiment(matched, snippet_sentiments)
+        drafts.append(_TopicDraft(text=topic, aggregate=aggregate))
 
-    built_rows.sort(key=lambda row: row[0], reverse=True)
-    return [
-        TopicSummary(
-            topic_id=f"gen{generation}-topic-{idx}",
-            name=row[1],
-            description=row[2],
-            summary=row[3],
-            review_count=row[0],
-            sentiment=row[4],
-            sentiment_label=row[5],
-            positive_sentiment_percentage=row[6],
-        )
-        for idx, row in enumerate(built_rows, start=1)
-    ]
+    return _build_sorted_topic_summaries(drafts, generation=generation)
 
 
 async def synthesize_topics(

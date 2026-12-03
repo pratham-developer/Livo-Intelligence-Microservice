@@ -53,7 +53,7 @@ class ServiceSettings(BaseSettings):
     min_reviews_for_analysis: int = Field(default=15, ge=1)
     embedding_model: str = "AkshitaS/bhasha-embed-v0"
 
-    llm_provider: Literal["groq"] = "groq"
+    llm_provider: str = "groq"
     groq_api_key: SecretStr | None = None
     groq_model: str = "qwen/qwen3.8-27b"
     llm_batch_size: int = Field(default=45, ge=1, le=200)
@@ -65,6 +65,7 @@ class ServiceSettings(BaseSettings):
         "api_host",
         "mongodb_database",
         "embedding_model",
+        "llm_provider",
         "groq_model",
         "rabbitmq_review_exchange",
         "rabbitmq_review_routing_key",
@@ -99,20 +100,18 @@ class ServiceSettings(BaseSettings):
             raise ValueError("rabbitmq_url must use amqp:// or amqps:// scheme.")
         return cleaned
 
+    def _require_secret(self, secret: SecretStr | None, env_name: str) -> SecretStr:
+        if secret is None:
+            raise ConfigurationError(f"{env_name} must be configured.")
+        stripped = secret.get_secret_value().strip()
+        if not stripped:
+            raise ConfigurationError(f"{env_name} must not be blank.")
+        return SecretStr(stripped)
+
     def require_internal_api_key(self) -> SecretStr:
         """Return a non-blank internal API key or fail closed."""
-        if self.internal_api_key is None:
-            raise ConfigurationError("INTERNAL_API_KEY must be configured for the API service.")
-        stripped = self.internal_api_key.get_secret_value().strip()
-        if not stripped:
-            raise ConfigurationError("INTERNAL_API_KEY must not be blank.")
-        return SecretStr(stripped)
+        return self._require_secret(self.internal_api_key, "INTERNAL_API_KEY")
 
     def require_groq_api_key(self) -> SecretStr:
         """Return a non-blank Groq API key or fail closed."""
-        if self.groq_api_key is None:
-            raise ConfigurationError("GROQ_API_KEY must be configured for the Groq LLM provider.")
-        stripped = self.groq_api_key.get_secret_value().strip()
-        if not stripped:
-            raise ConfigurationError("GROQ_API_KEY must not be blank.")
-        return SecretStr(stripped)
+        return self._require_secret(self.groq_api_key, "GROQ_API_KEY")

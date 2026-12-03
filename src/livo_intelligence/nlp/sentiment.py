@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from livo_intelligence.domain import SentimentCounts
 from livo_intelligence.nlp.clustering import TopicCluster
-from livo_intelligence.nlp.llm import LLMProvider
+from livo_intelligence.nlp.llm import LLMProvider, extract_json_payload
 from livo_intelligence.nlp.preprocessing import Snippet
 
 SentimentPolarity = Literal["positive", "neutral", "negative"]
@@ -25,6 +25,15 @@ _SENTIMENT_SYSTEM_PROMPT = (
 
 class LLMOutputValidationError(ValueError):
     """Raised when an LLM returns malformed or schema-invalid JSON."""
+
+
+class TopicSentimentAggregate(BaseModel):
+    """Aggregated unique-review sentiment statistics for one Topic."""
+
+    counts: SentimentCounts
+    label: str
+    positive_percentage: float = Field(ge=0.0, le=100.0)
+    review_count: int = Field(ge=0)
 
 
 class _SentimentItem(BaseModel):
@@ -55,12 +64,13 @@ async def classify_snippets_sentiment(
         batch = snippets[start : start + batch_size]
         numbered = [{"index": idx, "text": snippet.text} for idx, snippet in enumerate(batch)]
         user_prompt = json.dumps({"snippets": numbered}, ensure_ascii=False)
-        raw_json = await llm_provider.complete_json(
+        raw_output = await llm_provider.complete_json(
             system_prompt=_SENTIMENT_SYSTEM_PROMPT,
             user_prompt=user_prompt,
         )
+        cleaned_json = extract_json_payload(raw_output)
         try:
-            parsed = _SentimentBatchResponse.model_validate_json(raw_json)
+            parsed = _SentimentBatchResponse.model_validate_json(cleaned_json)
         except ValidationError as exc:
             raise LLMOutputValidationError(
                 f"Sentiment batch output failed schema validation: {exc}"
@@ -108,11 +118,15 @@ def _derive_sentiment_label(counts: SentimentCounts, total_reviews: int) -> str:
 def aggregate_snippets_sentiment(
     snippets: Sequence[Snippet],
     snippet_sentiments: Mapping[str, SentimentPolarity],
-) -> tuple[SentimentCounts, str, float, int]:
+) -> TopicSentimentAggregate:
     """Aggregate unique-review sentiment counts, label, positive %, and review count."""
     per_review: dict[str, list[SentimentPolarity]] = defaultdict(list)
     for snippet in snippets:
-        polarity = snippet_sentiments.get(snippet.snippet_id, "neutral")
+        polarity = snippet_sentiments.get(snippet.snippet_id)
+        if polarity is None:
+            raise LLMOutputValidationError(
+                f"Missing sentiment classification for snippet {snippet.snippet_id}."
+            )
         per_review[snippet.review_id].append(polarity)
 
     positive = 0
@@ -132,16 +146,17 @@ def aggregate_snippets_sentiment(
     counts = SentimentCounts(positive=positive, neutral=neutral, negative=negative)
     label = _derive_sentiment_label(counts, total)
     positive_pct = round(100.0 * positive / total, 1) if total > 0 else 0.0
-    return counts, label, positive_pct, total
+    return TopicSentimentAggregate(
+        counts=counts,
+        label=label,
+        positive_percentage=positive_pct,
+        review_count=total,
+    )
 
 
 def aggregate_topic_sentiment(
     cluster: TopicCluster,
     snippet_sentiments: Mapping[str, SentimentPolarity],
-) -> tuple[SentimentCounts, str, float]:
+) -> TopicSentimentAggregate:
     """Aggregate unique-review sentiment for one discovered TopicCluster."""
-    counts, label, positive_pct, _ = aggregate_snippets_sentiment(
-        cluster.snippets,
-        snippet_sentiments,
-    )
-    return counts, label, positive_pct
+    return aggregate_snippets_sentiment(cluster.snippets, snippet_sentiments)

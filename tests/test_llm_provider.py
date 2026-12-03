@@ -29,11 +29,27 @@ def test_create_llm_provider_fails_closed_without_groq_key() -> None:
         create_llm_provider(blank)
 
 
-def test_create_llm_provider_uses_configured_qwen_model() -> None:
+def test_create_llm_provider_uses_configured_qwen_model_and_supports_swapping() -> None:
     settings = ServiceSettings(_env_file=None, groq_api_key="gsk_test")
     provider = create_llm_provider(settings)
-
     assert provider.model_name == "qwen/qwen3.8-27b"
+
+    custom_settings = ServiceSettings(_env_file=None, llm_provider="custom-mock")
+
+    class CustomProvider:
+        model_name = "custom-model"
+
+        async def complete_json(self, *, system_prompt: str, user_prompt: str) -> str:
+            return "{}"
+
+    swapped = create_llm_provider(
+        custom_settings,
+        registry={"custom-mock": lambda _cfg: CustomProvider()},
+    )
+    assert swapped.model_name == "custom-model"
+
+    with pytest.raises(ConfigurationError, match="Unsupported LLM provider"):
+        create_llm_provider(custom_settings)
 
 
 def test_extract_json_payload_strips_think_blocks_and_markdown_fences() -> None:
@@ -47,7 +63,7 @@ def test_extract_json_payload_strips_think_blocks_and_markdown_fences() -> None:
     assert extract_json_payload(raw) == '{"topics": [{"name": "Cleanliness"}]}'
 
 
-async def test_groq_provider_retries_429_respecting_retry_after_header() -> None:
+async def test_groq_provider_retries_429_respecting_retry_after_plus_backoff() -> None:
     sleep_delays: list[float] = []
     attempts = 0
 
@@ -58,7 +74,7 @@ async def test_groq_provider_retries_429_respecting_retry_after_header() -> None
             if attempts == 1:
                 raise groq.RateLimitError(
                     "Rate limit exceeded",
-                    response=_http_response(429, headers={"retry-after": "3.5"}),
+                    response=_http_response(429, headers={"Retry-After": "3.5"}),
                     body=None,
                 )
             if attempts == 2:
@@ -70,7 +86,7 @@ async def test_groq_provider_retries_429_respecting_retry_after_header() -> None
             return SimpleNamespace(
                 choices=[
                     SimpleNamespace(
-                        message=SimpleNamespace(content="<think>ok</think>{\"ok\": true}")
+                        message=SimpleNamespace(content='<think>ok</think>{"ok": true}')
                     )
                 ]
             )
@@ -92,8 +108,34 @@ async def test_groq_provider_retries_429_respecting_retry_after_header() -> None
 
     assert result == '{"ok": true}'
     assert attempts == 3
-    # Attempt 1 saw Retry-After=3.5 (> base 1.0); attempt 2 saw exponential backoff 2.0
-    assert sleep_delays == [3.5, 2.0]
+    # Attempt 1: Retry-After (3.5) + base backoff (1.0) = 4.5s; attempt 2: 2.0s exponential backoff
+    assert sleep_delays == [4.5, 2.0]
+
+
+async def test_groq_provider_guards_empty_choices_and_think_only_output() -> None:
+    class EmptyChoicesCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(choices=[])
+
+    class ThinkOnlyCompletions:
+        async def create(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="<think>only</think>"))]
+            )
+
+    p1 = GroqLLMProvider(
+        api_key="gsk_test",
+        client=SimpleNamespace(chat=SimpleNamespace(completions=EmptyChoicesCompletions())),
+    )
+    p2 = GroqLLMProvider(
+        api_key="gsk_test",
+        client=SimpleNamespace(chat=SimpleNamespace(completions=ThinkOnlyCompletions())),
+    )
+
+    with pytest.raises(LLMProviderError, match="no completion choices"):
+        await p1.complete_json(system_prompt="sys", user_prompt="usr")
+    with pytest.raises(LLMProviderError, match="empty completion"):
+        await p2.complete_json(system_prompt="sys", user_prompt="usr")
 
 
 async def test_groq_provider_does_not_retry_auth_error_and_raises_on_exhaustion() -> None:
