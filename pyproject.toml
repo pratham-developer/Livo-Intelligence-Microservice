@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "livo-intelligence-service"
+version = "0.1.0"
+description = "Asynchronous hotel review ingestion, multilingual topic discovery, and aggregate insights microservice for Livo."
+readme = "AGENTS.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aio-pika>=9.4.0,<10.0.0",
+    "fastapi>=0.115.0,<1.0.0",
+    "pydantic>=2.8.0,<3.0.0",
+    "pydantic-settings>=2.4.0,<3.0.0",
+    "pymongo>=4.8.0,<5.0.0",
+    "structlog>=24.1.0,<26.0.0",
+    "uvicorn[standard]>=0.30.0,<1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx>=0.27.0,<1.0.0",
+    "mypy>=1.11.0,<2.0.0",
+    "pytest>=8.3.0,<9.0.0",
+    "pytest-asyncio>=0.24.0,<1.0.0",
+    "ruff>=0.6.0,<1.0.0",
+]
+
+[project.scripts]
+livo-intelligence = "livo_intelligence.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = "src"
+packages = ["livo_intelligence"]
+plugins = ["pydantic.mypy"]
